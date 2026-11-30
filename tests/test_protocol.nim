@@ -2112,7 +2112,7 @@ suite "nextMessage skipDataRow":
 
     var rows = 0
     var callbackError: ref CatchableError = nil
-    let onRow: RowCallback = proc(row: Row) {.gcsafe, raises: [CatchableError].} =
+    let onRow: RowCallback = proc(row: Row) {.gcsafe.} =
       inc rows
     expect PgProtocolError:
       discard conn.nextMessage(onRow = onRow, onRowError = addr callbackError)

@@ -10,14 +10,15 @@ import
   ../async_postgres/[async_backend, pg_client, pg_connection, pg_protocol, pg_types]
 import ../async_postgres/pg_connection/buffer_io
 from ../async_postgres/pg_client/core import copyBatchSize
-from ../async_postgres/pg_connection/types import recvBufLen
 when defined(posix):
   import std/posix
   when hasChronos:
-    from ../async_postgres/pg_connection/types import transport
+    from ../async_postgres/pg_connection/types import recvBufLen, transport
   else:
     from std/asyncnet import getFd
-    from ../async_postgres/pg_connection/types import socket
+    from ../async_postgres/pg_connection/types import recvBufLen, socket
+else:
+  from ../async_postgres/pg_connection/types import recvBufLen
 
 import mock_pg_server
 

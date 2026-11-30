@@ -1166,7 +1166,9 @@ suite "parseDsn: libpq's default TLS files":
           validateClientCertConfig(cfg)
 
   test "a key named elsewhere goes with the default certificate":
-    withTlsHome:
+    withTempDir:
+      let tls = tlsDir(dir)
+      createDir(tls)
       writeFile(tls / "postgresql.crt", "cert")
       writeKey(tls / "postgresql.key")
       let key = dir / "k.pem"
@@ -1181,7 +1183,9 @@ suite "parseDsn: libpq's default TLS files":
         .startsWith("PGSSLKEY: Cannot read sslkey file")
 
   test "a file named elsewhere that is not there keeps the default one out":
-    withTlsHome:
+    withTempDir:
+      let tls = tlsDir(dir)
+      createDir(tls)
       writeFile(tls / "root.crt", "ca")
       writeFile(tls / "postgresql.crt", "cert")
       writeKey(tls / "postgresql.key")

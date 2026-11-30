@@ -547,6 +547,18 @@ suite "Range toPgParam":
     except PgTypeError as e:
       check "date out of range in composite field" in e.msg
 
+  test "pgComposite instantiated under a narrow import writes multiranges":
+    let lo = dateTime(2024, mJan, 15, 5, 0, 0, 0, jstZone())
+    let hi = dateTime(2024, mJan, 20, 5, 0, 0, 0, jstZone())
+    let mr = toMultirange(rangeOf(lo, hi))
+    let s = toPgParam(
+      ProbeSpans(
+        spans: mr, domainSpans: toMultirange(rangeOf(ProbeAt(lo), ProbeAt(hi)))
+      )
+    ).value.get.toString
+    let tstz = toPgTsTzMultirangeParam(mr).value.get.toString
+    check s == encodeCompositeText(@[some(tstz), some(tstz)])
+
   test "toPgRangeParam raises nothing for an element type that cannot":
     check int4RangeParam().value.get.toString == "[1,5)"
 
