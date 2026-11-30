@@ -1765,3 +1765,291 @@ suite "E2E: copyInRowsStream":
       await conn.close()
 
     waitFor t()
+
+const copyAllSelect =
+  "SELECT n4, n2, n8, num_int::bigint AS num_int, num_str::text AS num_str, " &
+  "r, d, b, t, vc, ch, doc, js::text AS js, uid_str::text AS uid_str, uid, " &
+  "raw, tstz, ts, day, mood, ints, nums::bigint[] AS nums, tags, email, note " &
+  "FROM test_copy_out_all ORDER BY n4"
+
+proc countCopyOutRows[T](conn: PgConnection, sql: string): Future[int] {.async.} =
+  ## makeCopyOutRowsCallback inside a generic proc.
+  var n = 0
+  let cb = makeCopyOutRowsCallback(T):
+    n += batch.len
+  discard await conn.copyOutRowsStream(sql, cb)
+  return n
+
+suite "E2E: copyOutRows":
+  test "rows read as an rfBinary query's do":
+    proc t() {.async.} =
+      let conn = await connect(plainConfig())
+      discard await conn.exec("DROP TABLE IF EXISTS test_copy_out_all")
+      discard await conn.exec("DROP TYPE IF EXISTS test_copy_out_mood")
+      discard await conn.exec("DROP DOMAIN IF EXISTS test_copy_out_email")
+      discard await conn.exec("CREATE TYPE test_copy_out_mood AS ENUM ('happy', 'sad')")
+      discard await conn.exec("CREATE DOMAIN test_copy_out_email AS varchar(64)")
+      discard await conn.exec(
+        """CREATE TABLE test_copy_out_all (
+          n4 int, n2 smallint, n8 bigint, num_int numeric, num_str numeric(10, 2),
+          r real, d double precision, b boolean, t text, vc varchar(10), ch char(3),
+          doc jsonb, js json, uid_str uuid, uid uuid, raw bytea, tstz timestamptz,
+          ts timestamp, day date, mood test_copy_out_mood, ints int[], nums numeric[],
+          tags varchar[], email test_copy_out_email, note text)"""
+      )
+      discard
+        await conn.copyInRows("test_copy_out_all", @[copyAllRow(1), copyAllRow(2)])
+      let viaQuery =
+        (await conn.query(copyAllSelect, resultFormat = rfBinary)).to(seq[CopyAll])
+      let viaCopy = await conn.copyOutRows(copyAllSelect, CopyAll)
+      doAssert viaCopy.len == 2
+      for i in 0 .. 1:
+        let (a, b) = (viaQuery[i], viaCopy[i])
+        doAssert a.n4 == b.n4 and a.n2 == b.n2 and a.n8 == b.n8
+        doAssert a.numInt == b.numInt and a.numStr == b.numStr
+        doAssert a.r == b.r and a.d == b.d and a.b == b.b
+        doAssert a.t == b.t and a.vc == b.vc and a.ch == b.ch
+        doAssert a.doc == b.doc and a.js == b.js
+        doAssert a.uidStr == b.uidStr and a.uid == b.uid and a.raw == b.raw
+        doAssert a.tstz.toTime == b.tstz.toTime and a.ts.toTime == b.ts.toTime
+        doAssert a.day.toTime == b.day.toTime
+        doAssert a.mood == b.mood and a.ints == b.ints and a.nums == b.nums
+        doAssert a.tags == b.tags and a.email == b.email and a.note == b.note
+      doAssert conn.txStatus == tsIdle
+      discard await conn.exec("DROP TABLE test_copy_out_all")
+      discard await conn.exec("DROP TYPE test_copy_out_mood")
+      discard await conn.exec("DROP DOMAIN test_copy_out_email")
+      await conn.close()
+
+    waitFor t()
+
+  test "a tuple reads by position; a trailing comment and VALUES work":
+    proc t() {.async.} =
+      let conn = await connect(plainConfig())
+      let rows = await conn.copyOutRows(
+        "VALUES (1, 'a'), (2, NULL) -- note", (int32, Option[string])
+      )
+      doAssert rows == @[(1'i32, some("a")), (2'i32, none(string))]
+      let none0 = await conn.copyOutRows("SELECT 1 AS n WHERE false", tuple[n: int32])
+      doAssert none0.len == 0
+      await conn.close()
+
+    waitFor t()
+
+  test "the stream hands rows over in batches, in order":
+    proc t() {.async.} =
+      let conn = await connect(plainConfig())
+      var batches, total = 0
+      var inOrder = true
+      let cb = makeCopyOutRowsCallback(tuple[n: int64, s: string]):
+        inc batches
+        for r in batch:
+          inc total
+          if r.n != total or r.s != "row " & $total:
+            inOrder = false
+      let res = await conn.copyOutRowsStream(
+        "SELECT n, 'row ' || n AS s FROM generate_series(1, 100000) n", cb
+      )
+      doAssert res.affectedRows == 100000
+      doAssert total == 100000 and inOrder
+      doAssert batches > 1, $batches
+      await conn.close()
+
+    waitFor t()
+
+  test "a field without a column fails before the COPY":
+    proc t() {.async.} =
+      let conn = await connect(plainConfig())
+      var err = ""
+      try:
+        discard await conn.copyOutRows("SELECT 1 AS n", tuple[n: int32, m: int32])
+      except PgTypeError as e:
+        err = e.msg
+      doAssert "no column matches \"m\"" in err, err
+      doAssert conn.txStatus == tsIdle
+      doAssert (await conn.queryValue(int32, "SELECT 2")) == 2
+      await conn.close()
+
+    waitFor t()
+
+  test "a scalar field over another column type fails before the statement runs":
+    proc t() {.async.} =
+      let conn = await connect(plainConfig())
+      discard await conn.exec("DROP TABLE IF EXISTS test_copy_out_mismatch")
+      discard await conn.exec("CREATE TABLE test_copy_out_mismatch (id bigint)")
+      discard await conn.exec("INSERT INTO test_copy_out_mismatch VALUES (1), (2)")
+      discard await conn.exec("BEGIN")
+      var err = ""
+      try:
+        discard await conn.copyOutRows(
+          "DELETE FROM test_copy_out_mismatch RETURNING id", tuple[id: int32]
+        )
+      except PgTypeError as e:
+        err = e.msg
+      doAssert "has type OID 20" in err, err
+      doAssert conn.txStatus == tsInTransaction
+      discard await conn.exec("COMMIT")
+      doAssert (
+        await conn.queryValue(int64, "SELECT count(*) FROM test_copy_out_mismatch")
+      ) == 2
+      discard await conn.exec("DROP TABLE test_copy_out_mismatch")
+      await conn.close()
+
+    waitFor t()
+
+  test "an unreadable value names its row and leaves the connection usable":
+    proc t() {.async.} =
+      let conn = await connect(plainConfig())
+      var err = ""
+      try:
+        discard await conn.copyOutRows(
+          "SELECT n, CASE WHEN n = 3 THEN NULL ELSE 'x' END AS s " &
+            "FROM generate_series(1, 5) n",
+          tuple[n: int32, s: string],
+        )
+      except PgTypeError as e:
+        err = e.msg
+      doAssert err.startsWith("row 2: "), err
+      doAssert conn.txStatus == tsIdle
+      doAssert (await conn.queryValue(int32, "SELECT 2")) == 2
+      await conn.close()
+
+    waitFor t()
+
+  test "a callback's error is raised after the rest is drained":
+    proc t() {.async.} =
+      let conn = await connect(plainConfig())
+      let cb = makeCopyOutRowsCallback(tuple[n: int32]):
+        raise newException(ValueError, "stop")
+      var err = ""
+      try:
+        discard
+          await conn.copyOutRowsStream("SELECT n FROM generate_series(1, 10) n", cb)
+      except ValueError as e:
+        err = e.msg
+      doAssert "stop" in err, err
+      doAssert conn.txStatus == tsIdle
+      doAssert (await conn.queryValue(int32, "SELECT 2")) == 2
+      await conn.close()
+
+    waitFor t()
+
+  test "a statement without columns fails before the COPY":
+    proc t() {.async.} =
+      let conn = await connect(plainConfig())
+      discard await conn.exec("DROP TABLE IF EXISTS test_copy_out_dml")
+      discard await conn.exec("CREATE TABLE test_copy_out_dml (n int)")
+      var err = ""
+      try:
+        discard await conn.copyOutRows(
+          "INSERT INTO test_copy_out_dml VALUES (1)", tuple[n: int32]
+        )
+      except PgTypeError as e:
+        err = e.msg
+      doAssert "no columns" in err, err
+      doAssert conn.txStatus == tsIdle
+      err = ""
+      try:
+        discard await conn.copyOutRows("SELECT FROM test_copy_out_dml", tuple[n: int32])
+      except PgTypeError as e:
+        err = e.msg
+      doAssert "no target list" in err, err
+      let ret = await conn.copyOutRows(
+        "INSERT INTO test_copy_out_dml VALUES (1), (2) RETURNING n", tuple[n: int32]
+      )
+      doAssert ret == @[(n: 1'i32), (n: 2'i32)]
+      doAssert (await conn.queryValue(int64, "SELECT count(*) FROM test_copy_out_dml")) ==
+        2
+      discard await conn.exec("DROP TABLE test_copy_out_dml")
+      await conn.close()
+
+    waitFor t()
+
+  test "inside a transaction, it reads the transaction's rows and stays in it":
+    proc t() {.async.} =
+      let conn = await connect(plainConfig())
+      discard await conn.exec("DROP TABLE IF EXISTS test_copy_out_tx")
+      discard await conn.exec("CREATE TABLE test_copy_out_tx (n int)")
+      discard await conn.exec("BEGIN")
+      discard await conn.exec("INSERT INTO test_copy_out_tx VALUES (7)")
+      let rows = await conn.copyOutRows("TABLE test_copy_out_tx", tuple[n: int32])
+      doAssert rows == @[(n: 7'i32)]
+      doAssert conn.txStatus == tsInTransaction
+      discard await conn.exec("ROLLBACK")
+      discard await conn.exec("DROP TABLE test_copy_out_tx")
+      await conn.close()
+
+    waitFor t()
+
+  test "a string field over a type whose binary is not its text fails first":
+    proc t() {.async.} =
+      let conn = await connect(plainConfig())
+      discard await conn.exec("DROP TYPE IF EXISTS test_copy_out_pair")
+      discard await conn.exec("DROP TYPE IF EXISTS test_copy_out_mood2")
+      discard await conn.exec("CREATE TYPE test_copy_out_pair AS (a int)")
+      discard await conn.exec("CREATE TYPE test_copy_out_mood2 AS ENUM ('ok')")
+      for sql in [
+        "SELECT 'pg_class'::regclass AS s", "SELECT gen_random_uuid() AS s",
+        "SELECT ROW(1)::test_copy_out_pair AS s", "SELECT 100::float8 AS s",
+        "SELECT 1::float4 AS s", "SELECT 'ab'::bytea AS s",
+      ]:
+        var err = ""
+        try:
+          discard await conn.copyOutRows(sql, tuple[s: Option[string]])
+        except PgTypeError as e:
+          err = e.msg
+        doAssert "cast it to text" in err, sql & ": " & err
+        doAssert conn.txStatus == tsIdle
+      let ok = await conn.copyOutRows(
+        "SELECT 'pg_class'::regclass::text AS s, 'ok'::test_copy_out_mood2 AS m, " &
+          "'ab'::char(3) AS c, 'n'::name AS n",
+        tuple[s: string, m: string, c: string, n: string],
+      )
+      doAssert ok == @[(s: "pg_class", m: "ok", c: "ab ", n: "n")]
+      discard await conn.exec("DROP TYPE test_copy_out_pair")
+      discard await conn.exec("DROP TYPE test_copy_out_mood2")
+      await conn.close()
+
+    waitFor t()
+
+  test "a trailing semicolon is dropped; quoted ones are kept":
+    proc t() {.async.} =
+      let conn = await connect(plainConfig())
+      let rows = await conn.copyOutRows(
+        "SELECT ';' AS s, $$;$$ AS d ; \n", tuple[s: string, d: string]
+      )
+      doAssert rows == @[(s: ";", d: ";")]
+      # Here a backslash escapes the quote, which a lexer cannot know.
+      discard await conn.exec("SET standard_conforming_strings = off")
+      let esc = await conn.copyOutRows("SELECT 'a\\';b' AS s;", tuple[s: string])
+      doAssert esc == @[(s: "a';b")]
+      discard await conn.exec("RESET standard_conforming_strings")
+      await conn.close()
+
+    waitFor t()
+
+  test "a semicolon followed by a comment fails at the server":
+    proc t() {.async.} =
+      let conn = await connect(plainConfig())
+      var raised = false
+      try:
+        discard await conn.copyOutRows("SELECT 1 AS n; -- done", tuple[n: int32])
+      except PgQueryError:
+        raised = true
+      doAssert raised
+      doAssert conn.txStatus == tsIdle
+      doAssert (await conn.queryValue(int32, "SELECT 2")) == 2
+      await conn.close()
+
+    waitFor t()
+
+  test "the callback maker works inside a generic proc":
+    proc t() {.async.} =
+      let conn = await connect(plainConfig())
+      let n = await countCopyOutRows[tuple[n: int32]](
+        conn, "SELECT n FROM generate_series(1, 3) n"
+      )
+      doAssert n == 3
+      await conn.close()
+
+    waitFor t()

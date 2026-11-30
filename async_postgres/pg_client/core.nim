@@ -51,7 +51,9 @@ type
       SqlStateSerializationFailure, SqlStateDeadlockDetected
     ] ## SQLSTATEs that trigger retry.
 
-const copyBatchSize* = 262144 ## 256KB batch threshold for COPY IN buffering
+const copyBatchSize* = 262144
+  ## 256KB: the COPY IN send buffer threshold and the wire bytes per
+  ## ``copyOutRowsStream`` batch.
 
 const
   generatedStmtNameLen* = "_sc_".len + len($int.high)

@@ -2,12 +2,12 @@
 {.push warning[UnusedImport]: off.}
 import
   test_aggregate, test_async_backend, test_auth, test_bytes, test_cache,
-  test_conn_types, test_copy_race, test_copy_rows, test_credentials_provider, test_dsn,
-  test_dsn_env, test_errors, test_fill_recvbuf, test_keepalive, test_largeobject_parse,
-  test_listen_reconnect, test_macro_env_names, test_macro_sym_guard,
-  test_network_failure, test_pass_file, test_physical_replication, test_pool,
-  test_pool_cluster, test_pool_session_reset, test_private_access_guard, test_protocol,
-  test_protocol_fuzz, test_replication, test_replication_auto_confirm,
+  test_conn_types, test_copy_out_rows, test_copy_race, test_copy_rows,
+  test_credentials_provider, test_dsn, test_dsn_env, test_errors, test_fill_recvbuf,
+  test_keepalive, test_largeobject_parse, test_listen_reconnect, test_macro_env_names,
+  test_macro_sym_guard, test_network_failure, test_pass_file, test_physical_replication,
+  test_pool, test_pool_cluster, test_pool_session_reset, test_private_access_guard,
+  test_protocol, test_protocol_fuzz, test_replication, test_replication_auto_confirm,
   test_replication_keepalive, test_replication_restart, test_row_mapping, test_rowdata,
   test_saslprep, test_sendbuf_seal, test_server_error, test_session_attrs,
   test_source_scan, test_sql, test_ssl, test_tls_error_paths, test_transaction_cancel,

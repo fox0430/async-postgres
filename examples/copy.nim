@@ -2,7 +2,7 @@
 ##
 ## Demonstrates bulk data import/export using PostgreSQL's COPY protocol,
 ## including both buffered and streaming variants, and typed rows with
-## `copyInRows`.
+## `copyInRows` and `copyOutRows`.
 ##
 ## Usage:
 ##   nim c -r examples/copy.nim
@@ -83,5 +83,19 @@ proc main() {.async.} =
 
   let streamed = await conn.copyInRowsStream("items", pages)
   echo "copyInRowsStream wrote ", streamed.affectedRows, " rows"
+
+  # copyOutRows: a query's rows read back as typed values
+  let back = await conn.copyOutRows("SELECT id, name FROM items ORDER BY id", Item)
+  echo "\ncopyOutRows read:"
+  for it in back:
+    echo "  ", it.id, " ", it.name
+
+  # copyOutRowsStream: typed rows handed over in batches
+  var seen = 0
+  let batches = makeCopyOutRowsCallback(Item):
+    seen += batch.len
+
+  let outRows = await conn.copyOutRowsStream("TABLE items", batches)
+  echo "copyOutRowsStream read ", outRows.affectedRows, " rows (", seen, " seen)"
 
 waitFor main()

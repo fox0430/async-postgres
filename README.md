@@ -26,7 +26,7 @@ Async PostgreSQL client in Nim.
 - Prepared statements with server-side statement cache (LRU eviction)
 - Server-side cursors (streaming row chunks)
 - Transactions (`withTransaction`)
-- COPY IN / COPY OUT (buffered and streaming), including typed rows in binary COPY (`copyInRows`)
+- COPY IN / COPY OUT (buffered and streaming), including typed rows in binary COPY (`copyInRows`, `copyOutRows`)
 - Large Object API (streaming binary data)
 - LISTEN/NOTIFY with auto-reconnect
 - Advisory locks (session/transaction, exclusive/shared)
