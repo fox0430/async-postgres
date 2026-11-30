@@ -115,6 +115,10 @@ export copy.CopyInRowsCallback
 export copy.makeCopyInRowsCallback
 export copy.copyOut
 export copy.copyOutStream
+export copy.copyOutRows
+export copy.copyOutRowsStream
+export copy.CopyOutRowsCallback
+export copy.makeCopyOutRowsCallback
 
 # `transaction` — scoping macros. `rollbackGrace` stays in the submodule
 # for `pg_pool`'s `bindSym`.

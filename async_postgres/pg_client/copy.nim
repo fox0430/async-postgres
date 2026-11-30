@@ -1,6 +1,7 @@
 ## COPY IN / COPY OUT via the simple-query protocol, including the streaming
 ## `copyInStream` / `copyOutStream` variants that move data through callbacks,
-## and `copyInRows`, which writes typed rows in binary COPY.
+## and `copyInRows` / `copyOutRows`, which write and read typed rows in binary
+## COPY.
 ##
 ## Internal module: not part of the public API. Import the `pg_client` hub instead.
 
@@ -8,7 +9,7 @@ import std/[options, typetraits]
 
 import ../[async_backend, pg_protocol, pg_types]
 import ../pg_connection/[types, buffer_io, simple_query]
-import ../pg_types/copy_rows
+import ../pg_types/[copy_rows, copy_out_rows]
 import core, prepared, transaction
 
 proc pollCopyInError(
@@ -953,3 +954,213 @@ proc copyOutStream*(
       "COPY OUT stream timed out",
     )
   return info
+
+declareAsyncCallback(
+  CopyOutRowsCallback[T],
+  proc(rows: seq[T]): Future[void],
+  "Callback receiving each batch of rows from `copyOutRowsStream`.",
+)
+
+template makeCopyOutRowsCallback*(T: typedesc, body: untyped): CopyOutRowsCallback[T] =
+  ## Create a ``CopyOutRowsCallback[T]`` that works with both asyncdispatch and
+  ## chronos. Inside ``body``, the rows are available as ``batch: seq[T]``.
+  ##
+  ## .. code-block:: nim
+  ##   let cb = makeCopyOutRowsCallback(User):
+  ##     for u in batch:
+  ##       echo u.name
+  ##   discard await conn.copyOutRowsStream("SELECT id, name FROM users", cb)
+  when hasChronos:
+    CopyOutRowsCallback[T](
+      proc(batch {.inject.}: seq[T]) {.async: (raises: [CatchableError]).} =
+        body
+    )
+  else:
+    CopyOutRowsCallback[T](
+      proc(batch {.inject.}: seq[T]) {.async.} =
+        body
+    )
+
+template chunkCallback(body: untyped): CopyOutCallback =
+  ## ``makeCopyOutCallback`` for generic bodies, where an injected ``data``
+  ## would bind to the ``data`` procs in scope instead.
+  when hasChronos:
+    CopyOutCallback(
+      proc(chunk {.inject.}: sink seq[byte]) {.async: (raises: [CatchableError]).} =
+        body
+    )
+  else:
+    CopyOutCallback(
+      proc(chunk {.inject.}: sink seq[byte]) {.async.} =
+        body
+    )
+
+type
+  CopyOutRowsPlan = object
+    reader: CopyOutRowsReader ## For the query's described columns.
+    callback: CopyOutCallback ## Decodes the rows with ``reader``.
+    cols: seq[int] ## Per field, its column (see ``resolveRowColumns``).
+    stringCols: seq[int] ## Columns read with ``getStr``.
+
+  CopyOutRowsPlanner = proc(fields: seq[FieldDescription]): CopyOutRowsPlan {.
+    gcsafe, raises: [CatchableError]
+  .}
+
+proc planCopyOut[T](fields: seq[FieldDescription]): CopyOutRowsPlan =
+  ## The reader for ``fields`` with ``T``'s fields matched to them.
+  result.reader = newCopyOutRowsReader(fields)
+  result.reader.resolveCopyColumns(T, result.cols)
+  result.reader.checkColumnTypes(T, result.cols)
+  result.stringCols = result.reader.stringColumns(T, result.cols)
+
+func copyOutSql(sql: string): string =
+  ## ``COPY (sql) TO STDOUT (FORMAT binary)``. Run only once a Describe has
+  ## parsed ``sql`` as one statement. Trailing ``;`` and whitespace are cut
+  ## without lexing, which cannot know how ``standard_conforming_strings``
+  ## reads ``\'``; a quote ending at the last ``;`` would be unclosed.
+  var last = sql.len
+  while last > 0 and sql[last - 1] in {';', ' ', '\t', '\n', '\r', '\f', '\v'}:
+    dec last
+  # The newline ends a trailing line comment.
+  "COPY (" & sql[0 ..< last] & "\n) TO STDOUT (FORMAT binary)"
+
+proc copyOutRowsSteps(
+    conn: PgConnection, sql: string, planner: CopyOutRowsPlanner
+): Future[CommandResult] {.async.} =
+  ## Describe ``sql``, match the row type to it, then COPY the rows out.
+  let fields = await conn.describeColumns(sql)
+  if fields.len == 0:
+    raise newException(
+      PgTypeError,
+      "copyOutRows: the query returns no columns (a statement without RETURNING, " &
+        "or a SELECT with no target list?)",
+    )
+  let plan = planner(fields)
+  let candidates = plan.reader.enumCandidates(plan.stringCols)
+  let enums =
+    if candidates.len > 0:
+      await conn.enumTypes(candidates)
+    else:
+      newSeq[int32]()
+  plan.reader.checkStringColumns(plan.stringCols, enums)
+  let info = await conn.copyOutStream(copyOutSql(sql), plan.callback)
+  if not plan.reader.finished:
+    raise newException(
+      PgProtocolError, "binary COPY OUT: the stream ended before its trailer"
+    )
+  return initCommandResult(info.commandTag)
+
+proc copyOutRowsImpl(
+    conn: PgConnection, sql: string, planner: CopyOutRowsPlanner
+): Future[CommandResult] {.async.} =
+  checkNoNul(sql, "query")
+  conn.checkReady()
+  if conn.txStatus != tsIdle:
+    return await conn.copyOutRowsSteps(sql, planner)
+  # Hold the Describe's locks, which pin a relation's column types, until
+  # the COPY. A function's result type is not locked.
+  var res: CommandResult
+  conn.withTransaction:
+    res = await conn.copyOutRowsSteps(sql, planner)
+  return res
+
+proc copyOutRowsTimed(
+    conn: PgConnection, sql: string, planner: CopyOutRowsPlanner, timeout: Duration
+): Future[CommandResult] {.async.} =
+  var res: CommandResult
+  awaitOrInvalidate(
+    conn, res, copyOutRowsImpl(conn, sql, planner), timeout, "COPY OUT timed out"
+  )
+  return res
+
+proc copyOutRowsStream*[T: object | tuple | ref object](
+    conn: PgConnection,
+    sql: string,
+    callback: CopyOutRowsCallback[T],
+    timeout: Duration = ZeroDuration,
+): Future[CommandResult] =
+  ## `copyOutRows`, handing the rows to ``callback`` in batches of about
+  ## 256 KiB on the wire instead of collecting them; ``affectedRows`` is the
+  ## number of rows read. A batch waits for its 256 KiB or the end of the
+  ## rows, so a query that yields rows slowly reaches ``callback`` late.
+  ##
+  ## ``callback`` is awaited before more rows are read. If it raises, the
+  ## rest of the COPY is drained as for ``copyOutStream`` and its error is
+  ## raised.
+  ##
+  ## Outside a transaction, any error rolls back the transaction this call
+  ## opened, so a data-modifying statement is undone even after its rows
+  ## reached ``callback``. Open a transaction around the call to decide that.
+  let planner: CopyOutRowsPlanner = proc(
+      fields: seq[FieldDescription]
+  ): CopyOutRowsPlan =
+    var plan = planCopyOut[T](fields)
+    let reader = plan.reader
+    var cols = plan.cols
+    var batch: seq[T]
+    var bytes = 0
+    let push = chunkCallback:
+      bytes += chunk.len
+      reader.feed(chunk)
+      while reader.next():
+        batch.add(reader.decodeCopyRow(T, cols))
+      if batch.len > 0 and (bytes >= copyBatchSize or reader.finished):
+        bytes = 0
+        await callback(move batch)
+        batch = @[]
+    plan.callback = push
+    plan
+  copyOutRowsTimed(conn, sql, planner, timeout)
+
+proc copyOutRows*[T: object | tuple | ref object](
+    conn: PgConnection, sql: string, _: typedesc[T], timeout: Duration = ZeroDuration
+): Future[seq[T]] {.async.} =
+  ## Read the rows of the query ``sql`` as ``T`` with ``COPY (sql) TO STDOUT
+  ## (FORMAT binary)``. ``sql`` is a ``SELECT``, ``VALUES``, ``TABLE`` or a
+  ## data-modifying statement with ``RETURNING``, without parameters.
+  ##
+  ## Each row is read as ``to(row, T)`` reads a query's, with every column in
+  ## binary as under ``rfBinary``: a column only the text format can read
+  ## (an array over a domain, for one) raises ``PgTypeError``. ``sql`` is
+  ## described first, so these raise before the COPY: a field that matches
+  ## no column; a scalar field (an integer, float, ``bool``, ``DateTime``,
+  ## ``JsonNode``, ``seq[byte]``, ``PgNumeric``, ...) over a column type its
+  ## accessor refuses; a string field over a column ``getStr`` cannot render
+  ## from binary (``regclass``, ``uuid``, ``json``, ``float8``, ``bytea``, an
+  ## extension type such as ``hstore``), which needs a cast to text in the
+  ## query. Other fields (a user ``get``, arrays, ranges, composites) are
+  ## checked on the first row, after the statement has run.
+  ## Outside a transaction both run in one, which keeps the types of a
+  ## table's or view's columns from changing in between; a function's result
+  ## type is not held, and binary COPY carries no column types to check it
+  ## by. A trailing ``;`` is dropped, but not one followed by a comment.
+  ##
+  ## An error reading a row names it. COPY OUT cannot be aborted
+  ## from the client, so the rest of the rows are drained first and the
+  ## connection stays usable; cancel the query out of band (``cancel``) to
+  ## stop a large one sooner. On timeout the connection is retired unless the
+  ## wire had settled, and always inside a transaction this call opened.
+  ## Use ``copyOutRowsStream`` not to hold every row in memory.
+  ##
+  ## .. code-block:: nim
+  ##   type User = object
+  ##     id: int64
+  ##     name: string
+  ##     createdAt: DateTime
+  ##
+  ##   let users = await conn.copyOutRows(
+  ##     "SELECT id, name, created_at FROM users", User)
+  var all: seq[T]
+  let planner: CopyOutRowsPlanner = proc(
+      fields: seq[FieldDescription]
+  ): CopyOutRowsPlan =
+    var plan = planCopyOut[T](fields)
+    let reader = plan.reader
+    var cols = plan.cols
+    plan.callback = chunkCallback:
+      reader.feed(chunk)
+      while reader.next():
+        all.add(reader.decodeCopyRow(T, cols))
+    plan
+  discard await copyOutRowsTimed(conn, sql, planner, timeout)
+  return all

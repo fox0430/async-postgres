@@ -235,13 +235,17 @@ async_postgres/pg_bytes.nim	writeBE32
 async_postgres/pg_bytes.nim	writeBE64
 async_postgres/pg_bytes.nim	writeBytesAt
 async_postgres/pg_client.nim	export copy.CopyInRowsCallback
+async_postgres/pg_client.nim	export copy.CopyOutRowsCallback
 async_postgres/pg_client.nim	export copy.copyIn
 async_postgres/pg_client.nim	export copy.copyInRows
 async_postgres/pg_client.nim	export copy.copyInRowsStream
 async_postgres/pg_client.nim	export copy.copyInStream
 async_postgres/pg_client.nim	export copy.copyOut
+async_postgres/pg_client.nim	export copy.copyOutRows
+async_postgres/pg_client.nim	export copy.copyOutRowsStream
 async_postgres/pg_client.nim	export copy.copyOutStream
 async_postgres/pg_client.nim	export copy.makeCopyInRowsCallback
+async_postgres/pg_client.nim	export copy.makeCopyOutRowsCallback
 async_postgres/pg_client.nim	export core.AccessMode
 async_postgres/pg_client.nim	export core.DeferrableMode
 async_postgres/pg_client.nim	export core.IsolationLevel
@@ -308,8 +312,11 @@ async_postgres/pg_client/copy.nim	copyInRows
 async_postgres/pg_client/copy.nim	copyInRowsStream
 async_postgres/pg_client/copy.nim	copyInStream
 async_postgres/pg_client/copy.nim	copyOut
+async_postgres/pg_client/copy.nim	copyOutRows
+async_postgres/pg_client/copy.nim	copyOutRowsStream
 async_postgres/pg_client/copy.nim	copyOutStream
 async_postgres/pg_client/copy.nim	makeCopyInRowsCallback
+async_postgres/pg_client/copy.nim	makeCopyOutRowsCallback
 async_postgres/pg_client/core.nim	AccessMode
 async_postgres/pg_client/core.nim	AccessMode.amDefault
 async_postgres/pg_client/core.nim	AccessMode.amReadOnly
