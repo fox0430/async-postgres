@@ -3,7 +3,8 @@
 ## Demonstrates PostgreSQL logical replication using the pgoutput plugin,
 ## including a **reconnect-and-resume** loop: `startReplication` poisons its
 ## connection on any error, so the consumer reconnects and resumes from the
-## slot's confirmed position.
+## slot's confirmed position. `PgOutputDecoder` tracks the relations the
+## server sends and attaches each change's relation to it.
 ##
 ## Requires PostgreSQL configured with wal_level=logical (the repository's
 ## docker-compose.yml already sets it) and a user with REPLICATION privilege.
@@ -68,7 +69,6 @@ proc main() {.async.} =
         raise e
       echo "Reusing slot ", slotName
 
-  var relations: RelationCache
   var lastCommit = InvalidLsn # for progress reports only; the slot tracks resume
   var msgCount = 0 # messages of committed transactions only
   var failures = 0 # consecutive short-lived attempts
@@ -81,8 +81,13 @@ proc main() {.async.} =
   while true:
     var err: ref CatchableError = nil
     var txnMsgs = 0 # uncommitted messages are re-streamed on resume
+    # Streamed transactions interleave: their changes, per top-level xid and
+    # then per (sub)transaction, until a Stream Commit or Abort.
+    var streamed: Table[int32, CountTable[int32]]
     # Set once connected, so a hanging connect is not "stable".
     var streamStart = none(Moment)
+    # A new stream starts from the slot, so the decoder starts afresh too.
+    var decoder: PgOutputDecoder
     try:
       withReplConn(replConn):
         streamStart = some(Moment.now())
@@ -91,28 +96,39 @@ proc main() {.async.} =
           # is still buffered. The slot is dropped at the end of the run, so
           # these messages are never redelivered.
           if not done and msg.kind == rmkXLogData:
-            let pgMsg = decodePgOutput(msg.xlogData)
+            let pgMsg = decoder.decode(msg.xlogData)
             case pgMsg.kind
             of pomkRelation:
-              relations[pgMsg.relation.relationId] = pgMsg.relation
               echo "Relation: ", pgMsg.relation.namespace, ".", pgMsg.relation.name
             of pomkBegin:
               echo "BEGIN xid=", pgMsg.begin.xid
-            of pomkCommit:
-              echo "COMMIT"
+            of pomkCommit, pomkStreamCommit:
+              var endLsn: Lsn
+              var n: int
+              if pgMsg.kind == pomkCommit:
+                echo "COMMIT"
+                endLsn = pgMsg.commit.endLsn
+                n = txnMsgs
+                txnMsgs = 0
+              else:
+                echo "STREAM COMMIT xid=", pgMsg.streamCommit.xid
+                endLsn = pgMsg.streamCommit.endLsn
+                var counts: CountTable[int32]
+                discard streamed.pop(pgMsg.streamCommit.xid, counts)
+                for c in counts.values:
+                  n += c
               # A redelivered transaction repeats a position already counted;
               # the uncommitted messages before it are discarded either way.
-              if pgMsg.commit.endLsn > lastCommit:
-                msgCount += txnMsgs + 1
-              txnMsgs = 0
-              lastCommit = max(lastCommit, pgMsg.commit.endLsn)
+              if endLsn > lastCommit:
+                msgCount += n + 1
+              lastCommit = max(lastCommit, endLsn)
               if msgCount >= stopAfter:
                 # Still reports this transaction: the final status waits for
                 # this callback to return.
                 await replConn.stopReplication()
                 done = true
             of pomkInsert:
-              let rel = relations[pgMsg.insert.relationId]
+              let rel = pgMsg.insert.relation
               echo "INSERT into ", rel.name, ":"
               for i, field in pgMsg.insert.newTuple:
                 let colName =
@@ -128,12 +144,24 @@ proc main() {.async.} =
                 else:
                   echo "  ", colName, " = <", field.kind, ">"
             of pomkUpdate:
-              echo "UPDATE on ", relations[pgMsg.update.relationId].name
+              echo "UPDATE on ", pgMsg.update.relation.name
             of pomkDelete:
-              echo "DELETE on ", relations[pgMsg.delete.relationId].name
+              echo "DELETE on ", pgMsg.delete.relation.name
+            of pomkStreamAbort:
+              let a = pgMsg.streamAbort
+              echo "STREAM ABORT xid=", a.xid, " subxid=", a.subXid
+              if a.isSubTransactionAbort:
+                streamed.mgetOrPut(a.xid).del(a.subXid)
+              else:
+                streamed.del(a.xid)
             else:
               echo "Other: ", pgMsg.kind
-            if pgMsg.kind != pomkCommit:
+            if pgMsg.changeXid != 0:
+              streamed.mgetOrPut(pgMsg.streamXid).inc(pgMsg.changeXid)
+            elif pgMsg.kind notin {
+              pomkCommit, pomkStreamStart, pomkStreamStop, pomkStreamCommit,
+              pomkStreamAbort,
+            }:
               inc txnMsgs
 
         echo "Starting replication from slot ", slotName
@@ -142,6 +170,12 @@ proc main() {.async.} =
           slotName,
           InvalidLsn,
           options = @{"proto_version": "1", "publication_names": "test_pub"},
+          # To receive large transactions while they run (PostgreSQL 14+):
+          #   @{"proto_version": "2", "publication_names": "test_pub",
+          #     "streaming": "on"}
+          # Changes then also come in Stream Start ... Stream Stop blocks,
+          # committed by pomkStreamCommit (confirmed by autoConfirm) or dropped
+          # by pomkStreamAbort; the callback counts them per xid.
           callback = cb,
           autoConfirm = true,
         )

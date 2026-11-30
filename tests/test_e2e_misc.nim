@@ -478,7 +478,7 @@ suite "E2E: Logical Replication":
         discard
 
       # The empty value would reach the server as a flag-only option.
-      for bad in ["2", ""]:
+      for bad in ["5", "0", ""]:
         var raised = false
         try:
           await replConn.startReplication(
@@ -486,7 +486,7 @@ suite "E2E: Logical Replication":
           )
         except ValueError:
           raised = true
-        doAssert raised, "proto_version other than 1 should raise ValueError: " & bad
+        doAssert raised, "unsupported proto_version should raise ValueError: " & bad
 
       # Validation runs before checkReady / state change / wire I/O, so the
       # connection stays usable and the nonexistent slot is never referenced.

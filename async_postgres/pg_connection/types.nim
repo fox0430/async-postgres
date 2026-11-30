@@ -599,7 +599,9 @@ type
     replCopyDone: ReplWrite
       ## The client's CopyDone once requested, written after ``replFinalStatus``.
     replAutoConfirm: bool ## Logical stream confirms progress itself (``autoConfirm``).
-    replInTxn: bool ## ``autoConfirm``: between a pgoutput Begin and Commit.
+    replInTxn: bool
+      ## ``autoConfirm``: between a pgoutput Begin and Commit, or a Stream Start
+      ## and Stop.
     replInCallback: bool
       ## The stream's callback is running; the stop's final status waits for it.
     replReportedRaw: tuple[receive, flush, apply: uint64]
@@ -2924,13 +2926,13 @@ proc replResetStream*(conn: PgConnection, autoConfirm: bool, serverFlush: uint64
   conn.replSentFlushRaw = serverFlush
 
 proc replEnterTxn*(conn: PgConnection) {.inline.} =
-  ## ``autoConfirm``: a pgoutput ``Begin`` was seen; a commit now waits for the
-  ## callback to process it.
+  ## ``autoConfirm``: a pgoutput Begin or Stream Start was seen; keepalives
+  ## are not confirmed until `replExitTxn`.
   conn.replInTxn = true
 
 proc replExitTxn*(conn: PgConnection) {.inline.} =
-  ## ``autoConfirm``: the commit is processed, so positions may be reported
-  ## again.
+  ## ``autoConfirm``: a Commit was processed or a Stream Stop seen, so
+  ## positions may be reported again.
   conn.replInTxn = false
 
 proc setReplInCallback*(conn: PgConnection, value: bool) {.inline.} =
@@ -2943,7 +2945,8 @@ func replAutoConfirm*(conn: PgConnection): bool {.inline.} =
   conn.replAutoConfirm
 
 func replInTxn*(conn: PgConnection): bool {.inline.} =
-  ## ``autoConfirm``: between a pgoutput Begin and Commit.
+  ## ``autoConfirm``: between a pgoutput Begin and Commit, or a Stream Start
+  ## and Stop.
   conn.replInTxn
 
 func replInCallback*(conn: PgConnection): bool {.inline.} =
