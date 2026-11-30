@@ -452,14 +452,20 @@ proc formatDateTimeRangeText*[T](
 ): string {.raises: [PgTypeError].} =
   ## Sibling-only: ``user_types`` writes a composite's range field with it.
   ## ``T`` is ``DateTime`` or a ``distinct`` of it (a domain).
+  template boundText(x: T): string =
+    when T is distinct:
+      bound(distinctBase(T)(x))
+    else:
+      bound(x)
+
   if v.isEmpty:
     return "empty"
   result = if v.hasLower and v.lower.inclusive: "[" else: "("
   if v.hasLower:
-    result.add(quoteRangeElem(bound(distinctBase(T)(v.lower.value))))
+    result.add(quoteRangeElem(boundText(v.lower.value)))
   result.add(',')
   if v.hasUpper:
-    result.add(quoteRangeElem(bound(distinctBase(T)(v.upper.value))))
+    result.add(quoteRangeElem(boundText(v.upper.value)))
   result.add(if v.hasUpper and v.upper.inclusive: "]" else: ")")
 
 proc hasDateTimeBounds*(F: typedesc): bool {.compileTime.} =

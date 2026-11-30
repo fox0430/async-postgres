@@ -36,7 +36,7 @@ template sqlParseLoop*(
   ## not open a quote or comment, except a ``$`` inside an identifier; the ``$``
   ## of ``$N`` reaches it. It advances ``idx`` and adds to ``output`` only what
   ## it keeps. Inside ``normalBody``, ``c`` is ``sql[idx]``.
-  var state = sNormal
+  var state: SqlParseState = sNormal
   var dollarTag = ""
   var blockDepth = 0
   # The identifier token just read, if any: ``$`` continues it instead of

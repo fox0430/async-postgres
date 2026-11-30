@@ -8,7 +8,7 @@
 
 import std/[unittest, strutils, base64]
 when defined(linux):
-  from std/os import walkDir
+  from std/os import walkDir, sleep
   from std/net import newSocket, bindAddr, listen, getLocalAddr, connect, close
   from std/times import epochTime
 
@@ -16,14 +16,17 @@ import pkg/nimcrypto/pbkdf2
 
 import ../async_postgres/[async_backend, pg_protocol]
 import ../async_postgres/pg_connection {.all.}
-import ../async_postgres/pg_connection/buffer_io
 import ../async_postgres/pg_connection/types
 when compileOption("threads"):
   import std/[atomics, importutils, tables]
-  from std/os import sleep
+  when not defined(linux):
+    from std/os import sleep
   from ../async_postgres/pg_connection/buffer_io {.all.} import
-    threadGai, gai, Lookup, LookupFlight, flights
+    closeTransport, dialTargets, isConnected, nextMessage, resolveTargets, sendMsg,
+    shown, threadGai, gai, Lookup, LookupFlight, flights
   privateAccess(LookupFlight)
+else:
+  import ../async_postgres/pg_connection/buffer_io
 from ../async_postgres/pg_connection/lifecycle {.all.} import
   attemptHostTimed, fixedCredentials
 from ../async_postgres/pg_connection/simple_query {.all.} import
