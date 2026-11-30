@@ -30,7 +30,8 @@ Async PostgreSQL client in Nim.
 - Large Object API (streaming binary data)
 - LISTEN/NOTIFY with auto-reconnect
 - Advisory locks (session/transaction, exclusive/shared)
-- Logical and physical replication (pgoutput decoder for logical streams)
+- Logical and physical replication (pgoutput decoder for logical streams,
+  including streaming of large in-progress transactions)
 
 ### Types
 - Typed parameters (`pgParams` / `toPgParam`) and row accessors (`getStr`, `getInt`, ...)

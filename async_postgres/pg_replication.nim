@@ -3,7 +3,9 @@
 ## Provides types and procedures for consuming a logical replication stream
 ## via the PostgreSQL streaming replication protocol. The streaming API is
 ## plugin-agnostic (raw WAL bytes are delivered to a callback). A built-in
-## decoder for the ``pgoutput`` logical decoding plugin is included.
+## decoder for the ``pgoutput`` logical decoding plugin is included
+## (`PgOutputDecoder`), reading proto_version 1 and 2 (streaming of large
+## in-progress transactions).
 ##
 ## Quick start
 ## ===========
@@ -42,9 +44,10 @@ type
       ## Informational. On a physical stream it is the end of WAL the server
       ## can send, which may be ahead of this message's data: acknowledge
       ## ``receivedEndLsn`` (``startLsn + data.len``), never ``walEnd``. On a
-      ## logical stream it equals ``startLsn``; confirm ``CommitMessage.endLsn``
-      ## or ``PrimaryKeepalive.walEnd`` instead. With any output plugin, the
-      ## ``startLsn`` of a transaction's commit message is its end LSN.
+      ## logical stream it equals ``startLsn``; confirm ``CommitMessage.endLsn``,
+      ## ``StreamCommitMessage.endLsn`` or ``PrimaryKeepalive.walEnd``
+      ## instead. With any output plugin, the ``startLsn`` of a transaction's
+      ## commit message (pgoutput's Commit or Stream Commit) is its end LSN.
     sendTime*: int64 ## Server send time (microseconds since PG epoch)
     data*: seq[byte] ## Raw WAL data (plugin-dependent format)
 
@@ -111,6 +114,10 @@ type
     pomkDelete
     pomkTruncate
     pomkMessage
+    pomkStreamStart ## proto_version 2+: a streamed transaction's block begins
+    pomkStreamStop ## proto_version 2+: the current streamed block ends
+    pomkStreamCommit ## proto_version 2+: a streamed transaction committed
+    pomkStreamAbort ## proto_version 2+: a streamed (sub)transaction aborted
 
   RelationColumn* = object ## A single column in a relation definition.
     flags*: byte ## Bit 0: part of replica identity key
@@ -160,6 +167,9 @@ type
   InsertMessage* = object ## Row insertion.
     relationId*: int32
     newTuple*: seq[TupleField]
+    relation*: ref RelationInfo
+      ## The relation as of this change. Set by `PgOutputDecoder` only (nil
+      ## from `parsePgOutputMessage`); a later Relation message never changes it.
 
   UpdateMessage* = object ## Row update.
     relationId*: int32
@@ -169,6 +179,7 @@ type
       ## '\0' when no old tuple is present.
     oldTuple*: seq[TupleField]
     newTuple*: seq[TupleField]
+    relation*: ref RelationInfo ## As on `InsertMessage.relation`.
 
   DeleteMessage* = object ## Row deletion.
     relationId*: int32
@@ -176,10 +187,14 @@ type
       ## 'K' if oldTuple holds only the replica identity key,
       ## 'O' if it holds the full old row (REPLICA IDENTITY FULL).
     oldTuple*: seq[TupleField]
+    relation*: ref RelationInfo ## As on `InsertMessage.relation`.
 
   TruncateMessage* = object ## Table truncation.
     options*: byte ## Bit 0: CASCADE, bit 1: RESTART IDENTITY
     relationIds*: seq[int32]
+    relations*: seq[ref RelationInfo]
+      ## One per ``relationIds`` entry, in the same order. Set by
+      ## `PgOutputDecoder` only (empty from `parsePgOutputMessage`).
 
   LogicalMessage* = object
     ## Generic logical decoding message (via pg_logical_emit_message).
@@ -188,7 +203,42 @@ type
     prefix*: string
     content*: seq[byte]
 
+  # Transaction ids are PostgreSQL's uint32 xids carried as int32, like
+  # `BeginMessage.xid`: past 2^31 they read negative. Compare them only for
+  # equality.
+  StreamStartMessage* = object ## Start of a streamed block (proto_version 2+).
+    xid*: int32 ## Top-level transaction id; never 0. Negative past 2^31.
+    firstSegment*: bool ## True on the transaction's first block
+
+  StreamCommitMessage* = object ## Commit of a streamed transaction.
+    xid*: int32 ## Top-level transaction id. Negative past 2^31.
+    flags*: byte
+    commitLsn*: Lsn
+    endLsn*: Lsn
+    commitTime*: int64
+
+  StreamAbortMessage* = object
+    ## Abort of a streamed transaction, or of one of its subtransactions.
+    xid*: int32 ## Top-level transaction id. Negative past 2^31.
+    subXid*: int32
+      ## Aborted (sub)transaction; equals ``xid`` when the whole transaction
+      ## aborted. A subtransaction abort drops its changes and every change
+      ## streamed after its first one. An unseen ``subXid`` (an empty
+      ## subtransaction) drops nothing. Negative past 2^31.
+    abortLsn*: Lsn
+      ## Set with ``streaming 'parallel'`` only, else ``InvalidLsn``. Also
+      ## ``InvalidLsn`` for a transaction ended by a crash.
+    abortTime*: int64 ## Set with ``streaming 'parallel'`` only, else 0.
+
   PgOutputMessage* = object ## A decoded pgoutput plugin message.
+    changeXid*: int32
+      ## Inside a streamed block, the (sub)transaction id prefixed to a
+      ## Relation, Type, Insert, Update, Delete, Truncate or Message; 0
+      ## otherwise. Negative past 2^31.
+    streamXid*: int32
+      ## Top-level transaction id of the streamed block the message is in, 0
+      ## outside one. Stream Start and Stop carry their block's. Negative
+      ## past 2^31.
     case kind*: PgOutputMessageKind
     of pomkBegin:
       begin*: BeginMessage
@@ -210,6 +260,14 @@ type
       truncate*: TruncateMessage
     of pomkMessage:
       message*: LogicalMessage
+    of pomkStreamStart:
+      streamStart*: StreamStartMessage
+    of pomkStreamStop:
+      discard
+    of pomkStreamCommit:
+      streamCommit*: StreamCommitMessage
+    of pomkStreamAbort:
+      streamAbort*: StreamAbortMessage
 
   RelationCache* = Table[int32, RelationInfo]
     ## Cache of relation metadata received during replication.
@@ -218,6 +276,9 @@ type
 
 const
   InvalidLsn* = Lsn(0) ## Sentinel value representing an invalid or unset LSN.
+
+  SupportedProtoVersions = ["1", "2"]
+    ## pgoutput proto_version values the bundled decoder reads.
 
   MaxRelationColumns = 1600
     ## PostgreSQL's max columns per table (``MaxHeapAttributeNumber``).
@@ -358,41 +419,55 @@ proc decodeTuple(buf: openArray[byte], offset: int): (seq[TupleField], int) =
       raise newException(PgProtocolError, "Unknown tuple field kind: " & kind)
   (fields, pos)
 
-const CommitEndLsnPos = 10
-  ## pgoutput Commit: 'C', flags (1), commit LSN (8), then end LSN (8).
+proc readLsnAt(buf: openArray[byte], pos: int): Lsn {.inline.} =
+  Lsn(cast[uint64](readInt64At(buf, pos)))
 
-proc commitEndLsn(data: openArray[byte]): Lsn {.inline.} =
-  Lsn(cast[uint64](readInt64At(data, CommitEndLsnPos)))
+const
+  StreamAbortLen = 1 + 4 + 4 ## pgoutput Stream Abort: 'A', xid (4), subxid (4).
+  StreamAbortParallelLen = StreamAbortLen + 8 + 8
+    ## ``streaming 'parallel'`` appends abort LSN (8) and abort time (8).
 
-proc parsePgOutputMessage*(data: openArray[byte]): PgOutputMessage =
+proc parsePgOutputMessage*(data: openArray[byte], streamXid = 0'i32): PgOutputMessage =
   ## Decode a pgoutput logical decoding message from raw WAL bytes.
+  ##
+  ## ``streamXid`` is the top-level xid of the streamed block (proto_version
+  ## 2+) the message arrived in, 0 outside one: inside a block the server
+  ## prefixes Relation, Type, Insert, Update, Delete, Truncate and Message with
+  ## a (sub)transaction id. This proc keeps no state, so the caller tracks the
+  ## blocks; `PgOutputDecoder` does that, and checks their order.
   if data.len == 0:
     raise newException(PgProtocolError, "Empty pgoutput message")
   let msgType = char(data[0])
+  # Offset of the body after the type byte and, inside a block, the xid prefix.
+  var b = 1
+  var changeXid = 0'i32
+  if streamXid != 0 and msgType in {'R', 'Y', 'I', 'U', 'D', 'T', 'M'}:
+    changeXid = readInt32At(data, 1)
+    b = 5
   case msgType
   of 'B': # Begin
     var msg = BeginMessage()
-    msg.finalLsn = Lsn(cast[uint64](readInt64At(data, 1)))
+    msg.finalLsn = readLsnAt(data, 1)
     msg.commitTime = readInt64At(data, 9)
     msg.xid = readInt32At(data, 17)
-    PgOutputMessage(kind: pomkBegin, begin: msg)
+    result = PgOutputMessage(kind: pomkBegin, begin: msg)
   of 'C': # Commit
     var msg = CommitMessage()
     msg.flags = readByteAt(data, 1)
-    msg.commitLsn = Lsn(cast[uint64](readInt64At(data, 2)))
-    msg.endLsn = commitEndLsn(data)
+    msg.commitLsn = readLsnAt(data, 2)
+    msg.endLsn = readLsnAt(data, 10)
     msg.commitTime = readInt64At(data, 18)
-    PgOutputMessage(kind: pomkCommit, commit: msg)
+    result = PgOutputMessage(kind: pomkCommit, commit: msg)
   of 'O': # Origin
     var msg = OriginMessage()
-    msg.originLsn = Lsn(cast[uint64](readInt64At(data, 1)))
+    msg.originLsn = readLsnAt(data, 1)
     let (name, _) = decodeCStringAt(data, 9)
     msg.originName = name
-    PgOutputMessage(kind: pomkOrigin, origin: msg)
+    result = PgOutputMessage(kind: pomkOrigin, origin: msg)
   of 'R': # Relation
     var msg = RelationInfo()
-    msg.relationId = readInt32At(data, 1)
-    var pos = 5
+    msg.relationId = readInt32At(data, b)
+    var pos = b + 4
     let (ns, pos2) = decodeCStringAt(data, pos)
     msg.namespace = ns
     pos = pos2
@@ -416,30 +491,30 @@ proc parsePgOutputMessage*(data: openArray[byte]): PgOutputMessage =
       col.typeMod = readInt32At(data, pos)
       pos += 4
       msg.columns[i] = col
-    PgOutputMessage(kind: pomkRelation, relation: msg)
+    result = PgOutputMessage(kind: pomkRelation, relation: msg)
   of 'Y': # Type
     var msg = TypeMessage()
-    msg.typeId = readInt32At(data, 1)
-    var pos = 5
+    msg.typeId = readInt32At(data, b)
+    var pos = b + 4
     let (ns, pos2) = decodeCStringAt(data, pos)
     msg.namespace = ns
     pos = pos2
     let (name, _) = decodeCStringAt(data, pos)
     msg.name = name
-    PgOutputMessage(kind: pomkType, typeMsg: msg)
+    result = PgOutputMessage(kind: pomkType, typeMsg: msg)
   of 'I': # Insert
     var msg = InsertMessage()
-    msg.relationId = readInt32At(data, 1)
-    let marker = char(readByteAt(data, 5)) # 'N' (new tuple marker)
+    msg.relationId = readInt32At(data, b)
+    let marker = char(readByteAt(data, b + 4)) # 'N' (new tuple marker)
     if marker != 'N':
       raise newException(PgProtocolError, "Unknown Insert tuple marker: " & marker)
-    let (fields, _) = decodeTuple(data, 6)
+    let (fields, _) = decodeTuple(data, b + 5)
     msg.newTuple = fields
-    PgOutputMessage(kind: pomkInsert, insert: msg)
+    result = PgOutputMessage(kind: pomkInsert, insert: msg)
   of 'U': # Update
     var msg = UpdateMessage()
-    msg.relationId = readInt32At(data, 1)
-    var pos = 5
+    msg.relationId = readInt32At(data, b)
+    var pos = b + 4
     let marker = char(readByteAt(data, pos))
     inc pos
     if marker == 'K' or marker == 'O':
@@ -457,11 +532,11 @@ proc parsePgOutputMessage*(data: openArray[byte]): PgOutputMessage =
       raise newException(PgProtocolError, "Unknown Update tuple marker: " & marker)
     let (newFields, _) = decodeTuple(data, pos)
     msg.newTuple = newFields
-    PgOutputMessage(kind: pomkUpdate, update: msg)
+    result = PgOutputMessage(kind: pomkUpdate, update: msg)
   of 'D': # Delete
     var msg = DeleteMessage()
-    msg.relationId = readInt32At(data, 1)
-    var pos = 5
+    msg.relationId = readInt32At(data, b)
+    var pos = b + 4
     let marker = char(readByteAt(data, pos)) # 'K' (key) or 'O' (old tuple)
     if marker != 'K' and marker != 'O':
       raise newException(PgProtocolError, "Unknown Delete tuple marker: " & marker)
@@ -469,12 +544,12 @@ proc parsePgOutputMessage*(data: openArray[byte]): PgOutputMessage =
     inc pos
     let (fields, _) = decodeTuple(data, pos)
     msg.oldTuple = fields
-    PgOutputMessage(kind: pomkDelete, delete: msg)
+    result = PgOutputMessage(kind: pomkDelete, delete: msg)
   of 'T': # Truncate
     var msg = TruncateMessage()
-    let numRels = readInt32At(data, 1)
-    msg.options = readByteAt(data, 5)
-    var pos = 6
+    let numRels = readInt32At(data, b)
+    msg.options = readByteAt(data, b + 4)
+    var pos = b + 5
     # Each relation id is exactly 4 bytes; reject a count that cannot fit in the
     # remaining buffer before allocating, so a forged count can neither trigger
     # a huge allocation nor over-read in the loop below.
@@ -484,21 +559,59 @@ proc parsePgOutputMessage*(data: openArray[byte]): PgOutputMessage =
     for i in 0 ..< numRels:
       msg.relationIds[i] = readInt32At(data, pos)
       pos += 4
-    PgOutputMessage(kind: pomkTruncate, truncate: msg)
+    result = PgOutputMessage(kind: pomkTruncate, truncate: msg)
   of 'M': # Message
     var msg = LogicalMessage()
-    msg.flags = readByteAt(data, 1)
-    msg.lsn = Lsn(cast[uint64](readInt64At(data, 2)))
-    var pos = 10
+    msg.flags = readByteAt(data, b)
+    msg.lsn = readLsnAt(data, b + 1)
+    var pos = b + 9
     let (prefix, nextPos) = decodeCStringAt(data, pos)
     msg.prefix = prefix
     pos = nextPos
     let contentLen = readInt32At(data, pos)
     pos += 4
     msg.content = readBytesAt(data, pos, int(contentLen))
-    PgOutputMessage(kind: pomkMessage, message: msg)
+    result = PgOutputMessage(kind: pomkMessage, message: msg)
+  of 'S': # Stream Start
+    var msg = StreamStartMessage()
+    msg.xid = readInt32At(data, 1)
+    msg.firstSegment = readByteAt(data, 5) != 0
+    result = PgOutputMessage(kind: pomkStreamStart, streamStart: msg)
+    result.streamXid = msg.xid
+    return
+  of 'E': # Stream Stop
+    result = PgOutputMessage(kind: pomkStreamStop)
+  of 'c': # Stream Commit
+    var msg = StreamCommitMessage()
+    msg.xid = readInt32At(data, 1)
+    msg.flags = readByteAt(data, 5)
+    msg.commitLsn = readLsnAt(data, 6)
+    msg.endLsn = readLsnAt(data, 14)
+    msg.commitTime = readInt64At(data, 22)
+    result = PgOutputMessage(kind: pomkStreamCommit, streamCommit: msg)
+  of 'A': # Stream Abort
+    # The server marks the parallel form only by its length.
+    if data.len != StreamAbortLen and data.len != StreamAbortParallelLen:
+      raise newException(
+        PgProtocolError,
+        "pgoutput Stream Abort: unexpected length " & $data.len & " (expected " &
+          $StreamAbortLen & " or " & $StreamAbortParallelLen & ")",
+      )
+    var msg = StreamAbortMessage()
+    msg.xid = readInt32At(data, 1)
+    msg.subXid = readInt32At(data, 5)
+    if data.len == StreamAbortParallelLen:
+      msg.abortLsn = readLsnAt(data, 9)
+      msg.abortTime = readInt64At(data, 17)
+    result = PgOutputMessage(kind: pomkStreamAbort, streamAbort: msg)
   else:
     raise newException(PgProtocolError, "Unknown pgoutput message type: " & msgType)
+  result.changeXid = changeXid
+  result.streamXid = streamXid
+
+proc isSubTransactionAbort*(msg: StreamAbortMessage): bool {.inline.} =
+  ## True when only a subtransaction aborted, not the whole transaction.
+  msg.xid != msg.subXid
 
 proc receivedEndLsn*(msg: XLogData): Lsn =
   ## End LSN of the WAL data actually contained in this message
@@ -508,7 +621,8 @@ proc receivedEndLsn*(msg: XLogData): Lsn =
   ##
   ## Physical replication only: logical ``data`` is plugin output, not WAL
   ## bytes, so this may point past commits not yet sent. Confirm logical
-  ## progress with ``CommitMessage.endLsn`` or ``PrimaryKeepalive.walEnd``.
+  ## progress with ``CommitMessage.endLsn``, ``StreamCommitMessage.endLsn``
+  ## or ``PrimaryKeepalive.walEnd``.
   let startLsn = uint64(msg.startLsn)
   let dataLen = uint64(msg.data.len)
   # Unsigned addition wraps silently instead of raising; check before adding.
@@ -520,7 +634,102 @@ proc receivedEndLsn*(msg: XLogData): Lsn =
 
 proc decodePgOutput*(msg: XLogData): PgOutputMessage =
   ## Convenience: decode the pgoutput message from an XLogData's data field.
+  ## Reads proto_version 1 messages, or a later version's outside a streamed
+  ## block. Raises ``PgProtocolError`` on a Stream Start or Stop: the changes
+  ## between them carry an xid prefix it cannot track; use `PgOutputDecoder`
+  ## with ``streaming`` on.
+  if msg.data.len > 0 and char(msg.data[0]) in {'S', 'E'}:
+    raise newException(
+      PgProtocolError,
+      "decodePgOutput: streamed block (message '" & char(msg.data[0]) &
+        "'); decode a streaming stream with PgOutputDecoder",
+    )
   parsePgOutputMessage(msg.data)
+
+type PgOutputDecoder* = object
+  ## Stateful pgoutput decoder. Tracks streamed blocks (proto_version 2+) and
+  ## the relations the server sent, and attaches each change's relation
+  ## (`InsertMessage.relation` and the like).
+  ##
+  ## Relations are kept in one table, overwritten in arrival order inside and
+  ## outside blocks; the server re-sends a relation before any change that
+  ## depends on a different definition. A change keeps the relation it was
+  ## decoded with, so streamed changes may be held and processed after their
+  ## Stream Commit.
+  ##
+  ## Feed it every message of one stream, in order, from its start. After a
+  ## reconnect, `reset` it (or make a new one) before the next
+  ## ``startReplication``: a block cut off by the disconnect would make the
+  ## next Begin an error.
+  streamXid: int32
+  relations: Table[int32, ref RelationInfo]
+
+proc reset*(d: var PgOutputDecoder) =
+  ## Return to the state of a new decoder: outside any block, no relations.
+  d = PgOutputDecoder()
+
+proc lookupRelation(d: PgOutputDecoder, relationId: int32): ref RelationInfo =
+  result = d.relations.getOrDefault(relationId)
+  if result == nil:
+    raise newException(
+      PgProtocolError,
+      "pgoutput: change for relation " & $relationId &
+        " before its Relation message (was the decoder fed from the stream's start?)",
+    )
+
+proc decode*(d: var PgOutputDecoder, data: openArray[byte]): PgOutputMessage =
+  ## Decode one pgoutput message. Raises ``PgProtocolError`` for a malformed
+  ## message, one out of block order (a Stream Start inside a block, a Stream
+  ## Stop outside one, a Begin, Commit, Stream Commit or Stream Abort inside
+  ## one), or a change for a relation not yet sent. The decoder is left
+  ## unchanged when it raises.
+  if data.len > 0:
+    let inBlock = d.streamXid != 0
+    let t = char(data[0])
+    let misplaced =
+      case t
+      of 'S', 'B', 'C', 'c', 'A':
+        inBlock
+      of 'E':
+        not inBlock
+      else:
+        false
+    if misplaced:
+      raise newException(
+        PgProtocolError,
+        "pgoutput: message '" & t & "' " &
+          (if inBlock: "inside a streamed block" else: "outside a streamed block"),
+      )
+  result = parsePgOutputMessage(data, d.streamXid)
+  case result.kind
+  of pomkStreamStart:
+    if result.streamStart.xid == 0:
+      raise newException(PgProtocolError, "pgoutput: Stream Start with xid 0")
+    d.streamXid = result.streamStart.xid
+  of pomkStreamStop:
+    d.streamXid = 0
+  of pomkRelation:
+    # A fresh object: changes already returned keep the one they got.
+    let rel = new RelationInfo
+    rel[] = result.relation
+    d.relations[rel.relationId] = rel
+  of pomkInsert:
+    result.insert.relation = d.lookupRelation(result.insert.relationId)
+  of pomkUpdate:
+    result.update.relation = d.lookupRelation(result.update.relationId)
+  of pomkDelete:
+    result.delete.relation = d.lookupRelation(result.delete.relationId)
+  of pomkTruncate:
+    var rels = newSeqOfCap[ref RelationInfo](result.truncate.relationIds.len)
+    for id in result.truncate.relationIds:
+      rels.add(d.lookupRelation(id))
+    result.truncate.relations = move(rels)
+  else:
+    discard
+
+proc decode*(d: var PgOutputDecoder, msg: XLogData): PgOutputMessage =
+  ## Decode the pgoutput message in ``msg.data``; see the other overload.
+  d.decode(msg.data)
 
 # Replication callback types
 
@@ -977,8 +1186,10 @@ proc sendStandbyStatus*(
   ## connection.
   ##
   ## Values are sent verbatim, unlike ``confirmFlushed``. On a logical stream
-  ## pass ``CommitMessage.endLsn`` or ``PrimaryKeepalive.walEnd``, never
-  ## ``receivedEndLsn``: a flush past an unsent commit makes the server skip it.
+  ## pass ``CommitMessage.endLsn``, ``StreamCommitMessage.endLsn`` or a
+  ## ``PrimaryKeepalive.walEnd`` received outside a transaction or streamed
+  ## block, never ``receivedEndLsn``: a flush past an unsent commit makes the
+  ## server skip it.
   ## The auto-reply, periodic status and ``stopReplication`` never report less
   ## than the last update sent here: they send the ``confirmFlushed`` position
   ## or these, whichever is higher.
@@ -1186,7 +1397,8 @@ proc handleReplicationData(
   ## ``confirmFlushed`` and the auto-reply), emit an automatic keepalive reply on
   ## a ``PrimaryKeepalive`` with ``replyRequested`` when ``autoKeepaliveReply``
   ## is set (and, under ``autoConfirm`` regardless of it, on one outside a
-  ## transaction with an unreported position), then invoke the user
+  ## transaction or streamed block with an unreported position), then invoke
+  ## the user
   ## ``callback``. Shared by ``startReplication`` and
   ## ``startPhysicalReplication`` so the received-tracking and auto-reply logic
   ## lives in exactly one place.
@@ -1197,9 +1409,9 @@ proc handleReplicationData(
   ## proactive updates.
   var newLastStatusSent = lastStatusSent
   let replMsg = parseReplicationMessage(move(copyData))
-  # autoConfirm: a Commit is confirmed only once the callback has processed it.
-  var commitEnd = InvalidLsn
-  var sawCommit = false
+  # autoConfirm: a commit is confirmed only once the callback has processed it.
+  var exitTxn = false
+  var confirmAt = InvalidLsn
   case replMsg.kind
   of rmkXLogData:
     # Logical data isn't WAL bytes; a Commit's startLsn equals its endLsn.
@@ -1209,14 +1421,19 @@ proc handleReplicationData(
       of rskPhysical: replMsg.xlogData.receivedEndLsn
     discard conn.updateReplMaxReceivedLsn(received.toUInt64)
     if conn.replAutoConfirm() and replMsg.xlogData.data.len > 0:
+      # A transaction's last message carries its end LSN as startLsn, the
+      # position the server resumes after. A streamed block counts as in a
+      # transaction so keepalives inside it are not confirmed.
       case char(replMsg.xlogData.data[0])
-      of 'B':
+      of 'B', 'S':
         conn.replEnterTxn()
       of 'C':
-        # A short frame is left for the callback's own parse to reject.
-        sawCommit = true
-        if replMsg.xlogData.data.len >= CommitEndLsnPos + 8:
-          commitEnd = commitEndLsn(replMsg.xlogData.data)
+        exitTxn = true
+        confirmAt = replMsg.xlogData.startLsn
+      of 'E':
+        exitTxn = true
+      of 'c':
+        confirmAt = replMsg.xlogData.startLsn
       else:
         discard
   of rmkPrimaryKeepalive:
@@ -1243,9 +1460,10 @@ proc handleReplicationData(
   conn.setReplInCallback(true)
   try:
     await callback(replMsg)
-    if sawCommit:
+    if exitTxn:
       conn.replExitTxn()
-      discard conn.confirmReplReportable(commitEnd.toUInt64)
+    if confirmAt != InvalidLsn:
+      discard conn.confirmReplReportable(confirmAt.toUInt64)
   finally:
     conn.setReplInCallback(false)
   if conn.replStopStatusQueued():
@@ -1461,12 +1679,13 @@ proc startReplication*(
   ## and use ``sendStandbyStatus`` manually.
   ##
   ## ``autoConfirm`` (pgoutput only) confirms progress for you: a transaction's
-  ## ``CommitMessage.endLsn`` once the callback has returned for its Commit, and
-  ## a keepalive's ``walEnd`` outside a transaction (reported right away), so
-  ## the slot also advances while pgoutput skips unpublished transactions. The
-  ## callback returning therefore means "processed durably"; a callback raising
-  ## on a transaction's messages confirms nothing of it. A keepalive carries no
-  ## data, so its position is confirmed before its callback runs.
+  ## end LSN once the callback has returned for its Commit or Stream Commit
+  ## (the message's ``XLogData.startLsn``), and a keepalive's ``walEnd``
+  ## outside a transaction and outside a streamed block (reported right away),
+  ## so the slot also advances while pgoutput skips unpublished transactions.
+  ## The callback returning therefore means "processed durably"; a callback
+  ## raising on a transaction's messages confirms nothing of it. A keepalive
+  ## carries no data, so its position is confirmed before its callback runs.
   ##
   ## Nothing is confirmed once ``stopReplication``'s final status is encoded.
   ## That waits for a running callback to return, so a stop from a Commit's
@@ -1507,9 +1726,9 @@ proc startReplication*(
   ## command (keys stay identifier-validated). An empty value means a
   ## flag-only option (``binary`` rather than ``binary ''``). Raises
   ## ``PgStateError`` (closed by ``close()``, or busy) / ``PgConnectionError``
-  ## (lost) unless ``csReady``, and ``ValueError`` for a ``proto_version`` other
-  ## than ``1`` in ``options`` (the value must be the unquoted string ``"1"``,
-  ## an empty one included): the bundled pgoutput decoder supports v1 only. Any
+  ## (lost) unless ``csReady``, and ``ValueError`` for a ``proto_version`` in
+  ## ``options`` other than the unquoted ``"1"`` or ``"2"`` (an empty one
+  ## included): the versions the bundled pgoutput decoder reads. Any
   ## value already wrapped in quotes raises ``ValueError`` too, so the
   ## verbatim-options spelling cannot silently name a publication ``'my_pub'``
   ## or send a thrice-quoted ``binary`` flag the plugin rejects mid-stream.
@@ -1519,7 +1738,21 @@ proc startReplication*(
   ## NUL byte are rejected the same way.
   ## ``publication_names`` without an explicit ``proto_version`` adds
   ## ``proto_version '1'`` to the generated command, so a server-side default
-  ## bump cannot outrun that decoder.
+  ## bump cannot outrun that decoder; with ``streaming`` or ``two_phase`` also
+  ## given (any value, ``off`` included) it raises ``ValueError`` instead, as
+  ## those need a later version. A version or combination the server does not
+  ## support fails at START as ``PgQueryError``.
+  ##
+  ## **Streaming** (``proto_version "2"`` and ``streaming "on"``, PostgreSQL
+  ## 14+; always give the value, as a valueless ``streaming`` crashes the
+  ## PostgreSQL 18.3 walsender) delivers a large transaction in blocks while it
+  ## runs: Stream Start, changes, Stream Stop, repeated, then Stream Commit or
+  ## Stream Abort. Other transactions and other blocks may come between its
+  ## blocks. Decode with `PgOutputDecoder`. A streamed transaction is
+  ## confirmed only by its Stream Commit; until then a reconnect re-sends it
+  ## from its start, either streamed again or as a plain Begin ... Commit.
+  ## Drop whatever was held for it on reconnect. On a Stream Abort, drop the
+  ## aborted range (`StreamAbortMessage.subXid`).
   ##
   ## ``statusInterval`` (``ZeroDuration`` = off) sends a proactive Standby Status
   ## Update at least that often — receive = highest received, flush/apply =
@@ -1537,6 +1770,8 @@ proc startReplication*(
   # error rather than a mid-stream decode break.
   var hasProtoVersion = false
   var hasPublicationNames = false
+  var versionedOption = ""
+  var emptyVersionedOption = ""
   for (k, v) in options:
     if k.len == 0:
       raise newException(ValueError, "Empty replication option key")
@@ -1564,14 +1799,14 @@ proc startReplication*(
         raise newException(
           ValueError,
           "Empty proto_version: an empty value is sent as a flag-only option," &
-            " which pgoutput rejects (pass the unquoted value \"1\")",
+            " which pgoutput rejects (pass an unquoted value, e.g. \"1\")",
         )
-      if v != "1":
+      if v notin SupportedProtoVersions:
         raise newException(
           ValueError,
           "Unsupported pgoutput proto_version " & v &
-            ": the bundled decoder supports proto_version 1 only" &
-            " (pass option values unquoted, e.g. \"1\")",
+            ": the bundled decoder supports proto_version 1 to " &
+            SupportedProtoVersions[^1] & " (pass option values unquoted, e.g. \"1\")",
         )
     elif isPublicationNames:
       hasPublicationNames = true
@@ -1582,6 +1817,28 @@ proc startReplication*(
             " option, which pgoutput rejects (pass one or more publication" &
             " names, e.g. \"my_pub\")",
         )
+    elif k.cmpIgnoreCase("streaming") == 0 or k.cmpIgnoreCase("two_phase") == 0:
+      versionedOption = k
+      if v.len == 0:
+        emptyVersionedOption = k
+
+  if hasPublicationNames and emptyVersionedOption.len > 0:
+    # pgoutput reads a flag-only option as NULL; PostgreSQL 18.3's walsender
+    # crashes on it.
+    raise newException(
+      ValueError,
+      "Empty " & emptyVersionedOption & ": an empty value is sent as a" &
+        " flag-only option (pass a value, e.g. \"on\")",
+    )
+
+  if hasPublicationNames and not hasProtoVersion and versionedOption.len > 0:
+    # Pinning '1' would make the server reject the option; picking the version
+    # it needs would mean mirroring PostgreSQL's boolean parsing.
+    raise newException(
+      ValueError,
+      "Replication option " & versionedOption &
+        " needs an explicit proto_version (e.g. \"2\" for streaming)",
+    )
 
   if autoConfirm:
     if not hasPublicationNames:

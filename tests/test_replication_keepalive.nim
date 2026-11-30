@@ -1608,6 +1608,45 @@ suite "Replication: pgoutput proto_version defensive injection":
     check "publication_names 'p1'" in q
     check "proto_version '1'" in q
 
+  test "proto_version 2 is accepted":
+    let q = runStartReplicationCapture(
+      "test_slot",
+      @[("proto_version", "2"), ("publication_names", "p1"), ("streaming", "on")],
+    )
+    check "proto_version '2'" in q
+    check "streaming 'on'" in q
+
+  test "streaming or two_phase without proto_version raises ValueError":
+    proc attempt(options: seq[(string, string)]) {.async.} =
+      let cb = makeReplicationCallback:
+        discard msg
+      await PgConnection().startReplication(
+        "test_slot", options = options, callback = cb
+      )
+
+    # Any value: pinning '1' would make the server reject even "off".
+    for opt in [("streaming", "on"), ("streaming", "off"), ("Two_Phase", "on")]:
+      expect ValueError:
+        waitFor attempt(@[("publication_names", "p1"), opt])
+
+  test "empty streaming or two_phase raises ValueError":
+    proc attempt(options: seq[(string, string)]) {.async.} =
+      let cb = makeReplicationCallback:
+        discard msg
+      await PgConnection().startReplication(
+        "test_slot", options = options, callback = cb
+      )
+
+    for opt in [("streaming", ""), ("two_phase", "")]:
+      # publication_names after the option: checked once the loop is done.
+      expect ValueError:
+        waitFor attempt(@[("proto_version", "2"), opt, ("publication_names", "p1")])
+
+  test "streaming without publication_names is left to the plugin":
+    # Another plugin may have an option of the same name.
+    let q = runStartReplicationCapture("test_slot", @[("streaming", "on")])
+    check "(streaming 'on')" in q
+
   test "explicit proto_version is preserved and not duplicated":
     let q = runStartReplicationCapture(
       "test_slot", @[("proto_version", "1"), ("publication_names", "p1")]

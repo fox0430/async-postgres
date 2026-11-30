@@ -41,6 +41,27 @@ proc pgCommit(endLsn: int64): seq[byte] =
   result.addInt64(endLsn)
   result.addInt64(0) # commit time
 
+proc pgStreamStart(): seq[byte] =
+  result.add(byte('S'))
+  result.addInt32(700) # xid
+  result.add(1'u8) # first segment
+
+proc pgStreamStop(): seq[byte] =
+  @[byte('E')]
+
+proc pgStreamCommit(endLsn: int64): seq[byte] =
+  result.add(byte('c'))
+  result.addInt32(700) # xid
+  result.add(0'u8) # flags
+  result.addInt64(endLsn) # commit LSN
+  result.addInt64(endLsn)
+  result.addInt64(0) # commit time
+
+proc pgStreamAbort(): seq[byte] =
+  result.add(byte('A'))
+  result.addInt32(700) # xid
+  result.addInt32(700) # subxid
+
 proc pgChange(): seq[byte] =
   # Opaque to the library, which only inspects Begin/Commit.
   @[byte('I'), 0, 0, 0, 1]
@@ -187,14 +208,59 @@ suite "Replication: autoConfirm":
     # Once reported, the repeated keepalive sends nothing; then the stop mirror.
     check statusFlushes == @[0x2000'i64, 0x2000'i64]
 
-  test "a Commit with a zero endLsn still ends the transaction":
+  test "a Commit is confirmed at its startLsn, not the body's endLsn":
+    # The server sets both to the transaction's end; tell them apart here.
     resetObserved()
     var burst = xlog(startPos, pgBegin())
     burst.add(xlog(0x1800, pgCommit(0)))
-    burst.add(buildKeepalive(0x3000, 0, replyRequested = false))
+    # Not advancing: reports the commit, so the transaction ended.
+    burst.add(buildKeepalive(0x1800, 0, replyRequested = false))
     runStream(burst, Lsn(startPos), ""):
       discard msg
-    check statusFlushes == @[0x3000'i64, 0x3000'i64]
+    check statusFlushes == @[0x1800'i64, 0x1800'i64]
+
+  test "a keepalive inside a streamed block is not confirmed":
+    resetObserved()
+    var burst = xlog(0x1800, pgStreamStart())
+    burst.add(xlog(0x1800, pgChange()))
+    burst.add(buildKeepalive(0x1900, 0, replyRequested = true))
+    burst.add(xlog(0x1900, pgStreamStop()))
+    runStream(burst, Lsn(startPos), ""):
+      discard msg
+    check statusFlushes == @[startPos, startPos]
+
+  test "a keepalive between streamed blocks is confirmed":
+    # The streamed transaction commits later, so a reconnect re-sends it.
+    resetObserved()
+    var burst = xlog(0x1800, pgStreamStart())
+    burst.add(xlog(0x1800, pgChange()))
+    burst.add(xlog(0x1900, pgStreamStop()))
+    burst.add(buildKeepalive(0x1A00, 0, replyRequested = false))
+    runStream(burst, Lsn(startPos), ""):
+      discard msg
+    check statusFlushes == @[0x1A00'i64, 0x1A00'i64]
+
+  test "a Stream Commit is confirmed at its startLsn once its callback returned":
+    resetObserved()
+    var burst = xlog(0x1800, pgStreamStart())
+    burst.add(xlog(0x1800, pgChange()))
+    burst.add(xlog(0x1900, pgStreamStop()))
+    burst.add(xlog(0x2000, pgStreamCommit(0x1F00)))
+    runStream(burst, Lsn(startPos), ""):
+      if msg.kind == rmkXLogData and msg.xlogData.data[0] == byte('c'):
+        seenConfirmed.add(conn.confirmedFlushLsn)
+    check seenConfirmed == @[Lsn(startPos)]
+    check statusFlushes == @[0x2000'i64]
+
+  test "a Stream Abort confirms nothing":
+    resetObserved()
+    var burst = xlog(0x1800, pgStreamStart())
+    burst.add(xlog(0x1800, pgChange()))
+    burst.add(xlog(0x1900, pgStreamStop()))
+    burst.add(xlog(0x2000, pgStreamAbort()))
+    runStream(burst, Lsn(startPos), ""):
+      discard msg
+    check statusFlushes == @[startPos]
 
   test "nothing is confirmed or reported after stopReplication":
     resetObserved()
