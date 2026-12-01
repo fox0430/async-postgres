@@ -62,6 +62,27 @@ proc pgStreamAbort(): seq[byte] =
   result.addInt32(700) # xid
   result.addInt32(700) # subxid
 
+proc pgTwoPhase(t: char, endLsn: int64): seq[byte] =
+  ## Prepare ('P'), Stream Prepare ('p') or Commit Prepared ('K'): flags, two
+  ## LSNs, a time, xid and gid. Rollback Prepared ('r') has a second time.
+  result.add(byte(t))
+  result.add(0'u8) # flags
+  result.addInt64(endLsn) # prepare or commit LSN
+  result.addInt64(endLsn) # end LSN
+  result.addInt64(0)
+  if t == 'r':
+    result.addInt64(0) # rollback time
+  result.addInt32(700) # xid
+  result.add([byte('g'), 0])
+
+proc pgBeginPrepare(): seq[byte] =
+  result.add(byte('b'))
+  result.addInt64(0) # prepare LSN
+  result.addInt64(0) # end LSN
+  result.addInt64(0) # prepare time
+  result.addInt32(700) # xid
+  result.add([byte('g'), 0])
+
 proc pgChange(): seq[byte] =
   # Opaque to the library, which only inspects Begin/Commit.
   @[byte('I'), 0, 0, 0, 1]
@@ -261,6 +282,38 @@ suite "Replication: autoConfirm":
     runStream(burst, Lsn(startPos), ""):
       discard msg
     check statusFlushes == @[startPos]
+
+  test "a keepalive inside a prepared transaction is not confirmed":
+    resetObserved()
+    var burst = xlog(startPos, pgBeginPrepare())
+    burst.add(xlog(0x1800, pgChange()))
+    burst.add(buildKeepalive(0x1900, 0, replyRequested = true))
+    # The body's end LSN differs from startLsn to tell which one is confirmed.
+    burst.add(xlog(0x2000, pgTwoPhase('P', 0x1F00)))
+    runStream(burst, Lsn(startPos), ""):
+      if msg.kind == rmkXLogData and msg.xlogData.data[0] == byte('P'):
+        seenConfirmed.add(conn.confirmedFlushLsn)
+    check seenConfirmed == @[Lsn(startPos)]
+    check statusFlushes == @[startPos, 0x2000'i64]
+
+  test "a keepalive after a Prepare is confirmed":
+    resetObserved()
+    var burst = xlog(startPos, pgBeginPrepare())
+    burst.add(xlog(0x2000, pgTwoPhase('P', 0x2000)))
+    burst.add(buildKeepalive(0x3000, 0, replyRequested = false))
+    runStream(burst, Lsn(startPos), ""):
+      discard msg
+    check statusFlushes == @[0x3000'i64, 0x3000'i64]
+
+  test "Stream Prepare, Commit Prepared and Rollback Prepared are confirmed at their startLsn":
+    for t in ['p', 'K', 'r']:
+      resetObserved()
+      let burst = xlog(0x2000, pgTwoPhase(t, 0x1F00))
+      runStream(burst, Lsn(startPos), ""):
+        if msg.kind == rmkXLogData:
+          seenConfirmed.add(conn.confirmedFlushLsn)
+      check seenConfirmed == @[Lsn(startPos)]
+      check statusFlushes == @[0x2000'i64]
 
   test "nothing is confirmed or reported after stopReplication":
     resetObserved()

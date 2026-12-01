@@ -4,8 +4,9 @@
 ## via the PostgreSQL streaming replication protocol. The streaming API is
 ## plugin-agnostic (raw WAL bytes are delivered to a callback). A built-in
 ## decoder for the ``pgoutput`` logical decoding plugin is included
-## (`PgOutputDecoder`), reading proto_version 1 and 2 (streaming of large
-## in-progress transactions).
+## (`PgOutputDecoder`), reading proto_version 1 to 4: streaming of large
+## in-progress transactions (2), two-phase commit (3) and the parallel form of
+## Stream Abort (4).
 ##
 ## Quick start
 ## ===========
@@ -44,10 +45,11 @@ type
       ## Informational. On a physical stream it is the end of WAL the server
       ## can send, which may be ahead of this message's data: acknowledge
       ## ``receivedEndLsn`` (``startLsn + data.len``), never ``walEnd``. On a
-      ## logical stream it equals ``startLsn``; confirm ``CommitMessage.endLsn``,
-      ## ``StreamCommitMessage.endLsn`` or ``PrimaryKeepalive.walEnd``
-      ## instead. With any output plugin, the ``startLsn`` of a transaction's
-      ## commit message (pgoutput's Commit or Stream Commit) is its end LSN.
+      ## logical stream it equals ``startLsn``; confirm a transaction's end
+      ## LSN or ``PrimaryKeepalive.walEnd`` instead. With any output plugin,
+      ## the ``startLsn`` of a transaction's last message is its end LSN: for
+      ## pgoutput, a Commit, Stream Commit, Prepare, Stream Prepare, Commit
+      ## Prepared or Rollback Prepared.
     sendTime*: int64 ## Server send time (microseconds since PG epoch)
     data*: seq[byte] ## Raw WAL data (plugin-dependent format)
 
@@ -118,6 +120,12 @@ type
     pomkStreamStop ## proto_version 2+: the current streamed block ends
     pomkStreamCommit ## proto_version 2+: a streamed transaction committed
     pomkStreamAbort ## proto_version 2+: a streamed (sub)transaction aborted
+    # The two-phase kinds come on a two-phase slot, whatever the proto_version.
+    pomkBeginPrepare ## two-phase: a prepared transaction begins
+    pomkPrepare ## two-phase: a transaction was prepared
+    pomkStreamPrepare ## two-phase, streaming: a streamed transaction was prepared
+    pomkCommitPrepared ## two-phase: a prepared transaction committed
+    pomkRollbackPrepared ## two-phase: a prepared transaction rolled back
 
   RelationColumn* = object ## A single column in a relation definition.
     flags*: byte ## Bit 0: part of replica identity key
@@ -230,6 +238,46 @@ type
       ## ``InvalidLsn`` for a transaction ended by a crash.
     abortTime*: int64 ## Set with ``streaming 'parallel'`` only, else 0.
 
+  BeginPrepareMessage* = object
+    ## Start of a prepared transaction's changes (two-phase); its Prepare ends
+    ## them.
+    prepareLsn*: Lsn
+    endLsn*: Lsn
+    prepareTime*: int64 ## Microseconds since PG epoch
+    xid*: int32 ## Transaction id. Negative past 2^31.
+    gid*: string ## Global transaction identifier given to PREPARE TRANSACTION
+
+  PrepareMessage* = object
+    ## A transaction was prepared: after Begin Prepare's changes (Prepare), or
+    ## after a streamed transaction's blocks (Stream Prepare).
+    flags*: byte
+    prepareLsn*: Lsn
+    endLsn*: Lsn
+    prepareTime*: int64
+    xid*: int32 ## Negative past 2^31.
+    gid*: string
+
+  CommitPreparedMessage* = object ## COMMIT PREPARED of a prepared transaction.
+    flags*: byte
+    commitLsn*: Lsn
+    endLsn*: Lsn
+    commitTime*: int64
+    xid*: int32 ## Negative past 2^31.
+    gid*: string
+
+  RollbackPreparedMessage* = object
+    ## ROLLBACK PREPARED of a prepared transaction. May come for a ``gid``
+    ## never sent prepared (one prepared before the slot's two-phase start);
+    ## ignore it then. Such a transaction, when committed instead, is sent
+    ## whole and may be sent whole again after a reconnect: match by ``gid``.
+    flags*: byte
+    prepareEndLsn*: Lsn
+    rollbackEndLsn*: Lsn
+    prepareTime*: int64
+    rollbackTime*: int64
+    xid*: int32 ## Negative past 2^31.
+    gid*: string
+
   PgOutputMessage* = object ## A decoded pgoutput plugin message.
     changeXid*: int32
       ## Inside a streamed block, the (sub)transaction id prefixed to a
@@ -268,6 +316,14 @@ type
       streamCommit*: StreamCommitMessage
     of pomkStreamAbort:
       streamAbort*: StreamAbortMessage
+    of pomkBeginPrepare:
+      beginPrepare*: BeginPrepareMessage
+    of pomkPrepare, pomkStreamPrepare:
+      prepare*: PrepareMessage
+    of pomkCommitPrepared:
+      commitPrepared*: CommitPreparedMessage
+    of pomkRollbackPrepared:
+      rollbackPrepared*: RollbackPreparedMessage
 
   RelationCache* = Table[int32, RelationInfo]
     ## Cache of relation metadata received during replication.
@@ -277,7 +333,7 @@ type
 const
   InvalidLsn* = Lsn(0) ## Sentinel value representing an invalid or unset LSN.
 
-  SupportedProtoVersions = ["1", "2"]
+  SupportedProtoVersions = ["1", "2", "3", "4"]
     ## pgoutput proto_version values the bundled decoder reads.
 
   MaxRelationColumns = 1600
@@ -604,6 +660,44 @@ proc parsePgOutputMessage*(data: openArray[byte], streamXid = 0'i32): PgOutputMe
       msg.abortLsn = readLsnAt(data, 9)
       msg.abortTime = readInt64At(data, 17)
     result = PgOutputMessage(kind: pomkStreamAbort, streamAbort: msg)
+  of 'b': # Begin Prepare
+    var msg = BeginPrepareMessage()
+    msg.prepareLsn = readLsnAt(data, 1)
+    msg.endLsn = readLsnAt(data, 9)
+    msg.prepareTime = readInt64At(data, 17)
+    msg.xid = readInt32At(data, 25)
+    msg.gid = decodeCStringAt(data, 29)[0]
+    result = PgOutputMessage(kind: pomkBeginPrepare, beginPrepare: msg)
+  of 'P', 'p': # Prepare, Stream Prepare
+    var msg = PrepareMessage()
+    msg.flags = readByteAt(data, 1)
+    msg.prepareLsn = readLsnAt(data, 2)
+    msg.endLsn = readLsnAt(data, 10)
+    msg.prepareTime = readInt64At(data, 18)
+    msg.xid = readInt32At(data, 26)
+    msg.gid = decodeCStringAt(data, 30)[0]
+    let kind: range[pomkPrepare .. pomkStreamPrepare] =
+      if msgType == 'P': pomkPrepare else: pomkStreamPrepare
+    result = PgOutputMessage(kind: kind, prepare: msg)
+  of 'K': # Commit Prepared
+    var msg = CommitPreparedMessage()
+    msg.flags = readByteAt(data, 1)
+    msg.commitLsn = readLsnAt(data, 2)
+    msg.endLsn = readLsnAt(data, 10)
+    msg.commitTime = readInt64At(data, 18)
+    msg.xid = readInt32At(data, 26)
+    msg.gid = decodeCStringAt(data, 30)[0]
+    result = PgOutputMessage(kind: pomkCommitPrepared, commitPrepared: msg)
+  of 'r': # Rollback Prepared
+    var msg = RollbackPreparedMessage()
+    msg.flags = readByteAt(data, 1)
+    msg.prepareEndLsn = readLsnAt(data, 2)
+    msg.rollbackEndLsn = readLsnAt(data, 10)
+    msg.prepareTime = readInt64At(data, 18)
+    msg.rollbackTime = readInt64At(data, 26)
+    msg.xid = readInt32At(data, 34)
+    msg.gid = decodeCStringAt(data, 38)[0]
+    result = PgOutputMessage(kind: pomkRollbackPrepared, rollbackPrepared: msg)
   else:
     raise newException(PgProtocolError, "Unknown pgoutput message type: " & msgType)
   result.changeXid = changeXid
@@ -621,8 +715,8 @@ proc receivedEndLsn*(msg: XLogData): Lsn =
   ##
   ## Physical replication only: logical ``data`` is plugin output, not WAL
   ## bytes, so this may point past commits not yet sent. Confirm logical
-  ## progress with ``CommitMessage.endLsn``, ``StreamCommitMessage.endLsn``
-  ## or ``PrimaryKeepalive.walEnd``.
+  ## progress with a transaction's end LSN (``XLogData.startLsn`` of its last
+  ## message) or ``PrimaryKeepalive.walEnd``.
   let startLsn = uint64(msg.startLsn)
   let dataLen = uint64(msg.data.len)
   # Unsigned addition wraps silently instead of raising; check before adding.
@@ -680,15 +774,15 @@ proc lookupRelation(d: PgOutputDecoder, relationId: int32): ref RelationInfo =
 proc decode*(d: var PgOutputDecoder, data: openArray[byte]): PgOutputMessage =
   ## Decode one pgoutput message. Raises ``PgProtocolError`` for a malformed
   ## message, one out of block order (a Stream Start inside a block, a Stream
-  ## Stop outside one, a Begin, Commit, Stream Commit or Stream Abort inside
-  ## one), or a change for a relation not yet sent. The decoder is left
-  ## unchanged when it raises.
+  ## Stop outside one, or inside one a Begin, Commit, Stream Commit, Stream
+  ## Abort or two-phase message), or a change for a relation not yet sent.
+  ## The decoder is left unchanged when it raises.
   if data.len > 0:
     let inBlock = d.streamXid != 0
     let t = char(data[0])
     let misplaced =
       case t
-      of 'S', 'B', 'C', 'c', 'A':
+      of 'S', 'B', 'C', 'c', 'A', 'b', 'P', 'p', 'K', 'r':
         inBlock
       of 'E':
         not inBlock
@@ -1186,8 +1280,9 @@ proc sendStandbyStatus*(
   ## connection.
   ##
   ## Values are sent verbatim, unlike ``confirmFlushed``. On a logical stream
-  ## pass ``CommitMessage.endLsn``, ``StreamCommitMessage.endLsn`` or a
-  ## ``PrimaryKeepalive.walEnd`` received outside a transaction or streamed
+  ## pass a transaction's end LSN (``XLogData.startLsn`` of its Commit, Stream
+  ## Commit, Prepare, Stream Prepare, Commit Prepared or Rollback Prepared) or
+  ## a ``PrimaryKeepalive.walEnd`` received outside a transaction or streamed
   ## block, never ``receivedEndLsn``: a flush past an unsent commit makes the
   ## server skip it.
   ## The auto-reply, periodic status and ``stopReplication`` never report less
@@ -1425,14 +1520,14 @@ proc handleReplicationData(
       # position the server resumes after. A streamed block counts as in a
       # transaction so keepalives inside it are not confirmed.
       case char(replMsg.xlogData.data[0])
-      of 'B', 'S':
+      of 'B', 'S', 'b':
         conn.replEnterTxn()
-      of 'C':
+      of 'C', 'P':
         exitTxn = true
         confirmAt = replMsg.xlogData.startLsn
       of 'E':
         exitTxn = true
-      of 'c':
+      of 'c', 'p', 'K', 'r':
         confirmAt = replMsg.xlogData.startLsn
       else:
         discard
@@ -1679,8 +1774,9 @@ proc startReplication*(
   ## and use ``sendStandbyStatus`` manually.
   ##
   ## ``autoConfirm`` (pgoutput only) confirms progress for you: a transaction's
-  ## end LSN once the callback has returned for its Commit or Stream Commit
-  ## (the message's ``XLogData.startLsn``), and a keepalive's ``walEnd``
+  ## end LSN once the callback has returned for its Commit, Stream Commit,
+  ## Prepare, Stream Prepare, Commit Prepared or Rollback Prepared (the
+  ## message's ``XLogData.startLsn``), and a keepalive's ``walEnd``
   ## outside a transaction and outside a streamed block (reported right away),
   ## so the slot also advances while pgoutput skips unpublished transactions.
   ## The callback returning therefore means "processed durably"; a callback
@@ -1727,7 +1823,7 @@ proc startReplication*(
   ## flag-only option (``binary`` rather than ``binary ''``). Raises
   ## ``PgStateError`` (closed by ``close()``, or busy) / ``PgConnectionError``
   ## (lost) unless ``csReady``, and ``ValueError`` for a ``proto_version`` in
-  ## ``options`` other than the unquoted ``"1"`` or ``"2"`` (an empty one
+  ## ``options`` other than the unquoted ``"1"`` to ``"4"`` (an empty one
   ## included): the versions the bundled pgoutput decoder reads. Any
   ## value already wrapped in quotes raises ``ValueError`` too, so the
   ## verbatim-options spelling cannot silently name a publication ``'my_pub'``
@@ -1752,7 +1848,28 @@ proc startReplication*(
   ## confirmed only by its Stream Commit; until then a reconnect re-sends it
   ## from its start, either streamed again or as a plain Begin ... Commit.
   ## Drop whatever was held for it on reconnect. On a Stream Abort, drop the
-  ## aborted range (`StreamAbortMessage.subXid`).
+  ## aborted range (`StreamAbortMessage.subXid`). ``proto_version "4"`` with
+  ## ``streaming "parallel"`` (PostgreSQL 16+) adds the abort LSN and time to
+  ## Stream Abort.
+  ##
+  ## **Two-phase commit** (``proto_version "3"`` and ``two_phase "on"``,
+  ## PostgreSQL 15+, with ``max_prepared_transactions`` above 0 on the server)
+  ## delivers a prepared transaction at PREPARE TRANSACTION, as Begin Prepare,
+  ## changes, Prepare (or, streamed, blocks then Stream Prepare), and later its
+  ## Commit Prepared or Rollback Prepared. Under ``autoConfirm`` the Prepare's
+  ## callback returning confirms it, so after a reconnect usually only its
+  ## Commit or Rollback Prepared comes and that callback must persist the
+  ## prepared changes. A transaction prepared before the slot became
+  ## two-phase is sent whole at COMMIT PREPARED (Begin Prepare ... Prepare,
+  ## then Commit Prepared); confirming its Prepare does not cover it, so a
+  ## reconnect before its Commit Prepared is confirmed sends it whole again.
+  ## Skip a Begin Prepare whose ``gid`` is already held. Its ROLLBACK PREPARED
+  ## sends only a Rollback Prepared for a ``gid`` never seen; ignore it.
+  ##
+  ## ``two_phase "on"`` is stored in the slot, even one created without
+  ## TWO_PHASE: later STARTs receive the two-phase messages with any
+  ## ``proto_version``, ``"1"`` included. On PostgreSQL 18, ``ALTER_REPLICATION_SLOT
+  ## name (TWO_PHASE false)`` turns it off again.
   ##
   ## ``statusInterval`` (``ZeroDuration`` = off) sends a proactive Standby Status
   ## Update at least that often — receive = highest received, flush/apply =
@@ -1837,7 +1954,8 @@ proc startReplication*(
     raise newException(
       ValueError,
       "Replication option " & versionedOption &
-        " needs an explicit proto_version (e.g. \"2\" for streaming)",
+        " needs an explicit proto_version (e.g. \"2\" for streaming, \"3\" for" &
+        " two_phase)",
     )
 
   if autoConfirm:
