@@ -29,4 +29,5 @@ services:
           -c ssl=on \
           -c ssl_cert_file=/var/lib/postgresql/server.crt \
           -c ssl_key_file=/var/lib/postgresql/server.key \
-          -c wal_level=logical
+          -c wal_level=logical \
+          -c max_prepared_transactions=10

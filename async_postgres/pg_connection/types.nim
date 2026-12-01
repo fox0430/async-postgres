@@ -2926,13 +2926,13 @@ proc replResetStream*(conn: PgConnection, autoConfirm: bool, serverFlush: uint64
   conn.replSentFlushRaw = serverFlush
 
 proc replEnterTxn*(conn: PgConnection) {.inline.} =
-  ## ``autoConfirm``: a pgoutput Begin or Stream Start was seen; keepalives
-  ## are not confirmed until `replExitTxn`.
+  ## ``autoConfirm``: a pgoutput Begin, Begin Prepare or Stream Start was
+  ## seen; keepalives are not confirmed until `replExitTxn`.
   conn.replInTxn = true
 
 proc replExitTxn*(conn: PgConnection) {.inline.} =
-  ## ``autoConfirm``: a Commit was processed or a Stream Stop seen, so
-  ## positions may be reported again.
+  ## ``autoConfirm``: a Commit or Prepare was processed or a Stream Stop
+  ## seen, so positions may be reported again.
   conn.replInTxn = false
 
 proc setReplInCallback*(conn: PgConnection, value: bool) {.inline.} =
@@ -2945,8 +2945,8 @@ func replAutoConfirm*(conn: PgConnection): bool {.inline.} =
   conn.replAutoConfirm
 
 func replInTxn*(conn: PgConnection): bool {.inline.} =
-  ## ``autoConfirm``: between a pgoutput Begin and Commit, or a Stream Start
-  ## and Stop.
+  ## ``autoConfirm``: between a pgoutput Begin and Commit, a Begin Prepare
+  ## and Prepare, or a Stream Start and Stop.
   conn.replInTxn
 
 func replInCallback*(conn: PgConnection): bool {.inline.} =
