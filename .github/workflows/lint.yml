@@ -1,0 +1,37 @@
+name: Lint workflows
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/**'
+  push:
+    paths:
+      - '.github/workflows/**'
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # The workspace is mounted into a third-party image.
+          persist-credentials: false
+
+      # Pin by digest so upgrading actionlint is an explicit change.
+      #
+      # 1.7.12 does not know background steps: it rejects the `background`
+      # key and reports `wait` steps as having neither `run` nor `uses`.
+      # Keep the ignores narrow so other syntax errors still fail the job.
+      - name: Check workflow files
+        run: |
+          docker run --rm \
+            --volume "$PWD:$PWD" \
+            --workdir "$PWD" \
+            rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
+            -ignore 'unexpected key "background"' \
+            -ignore 'step must run script with "run" section or run action with "uses" section'

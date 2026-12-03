@@ -86,18 +86,11 @@ jobs:
 
       # macOS and Windows runners cannot run the Linux PostgreSQL container.
       - name: Start PostgreSQL
-        id: start-psql
         if: runner.os == 'Linux'
         run: docker compose up -d --wait
-        background: true
 
       - name: Install chronos
-        id: install-chronos
         run: nimble install chronos -y
-        background: true
-
-      - name: Wait setup
-        wait: [start-psql, install-chronos]
 
       - name: Install async_postgres
         shell: bash
@@ -143,5 +136,7 @@ jobs:
         run: |
           nim doc --project --index:on --outdir:./htmldocs ./async_postgres.nim
 
+      # Wait explicitly so a test failure fails the job and the cache post
+      # step does not save ~/.nimble while the tests still write to it.
       - name: Wait tests
         wait: [run-tests, run-unit-tests]
