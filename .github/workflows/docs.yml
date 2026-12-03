@@ -9,10 +9,15 @@ on:
     branches:
       - main
 
+# Queue deployments so an older build never publishes after a newer one.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
 jobs:
   build:
     permissions:
-      contents: write
+      contents: read
     runs-on: ubuntu-latest
 
     steps:
@@ -48,3 +53,4 @@ jobs:
 
     steps:
       - uses: actions/deploy-pages@v4
+        id: deployment
