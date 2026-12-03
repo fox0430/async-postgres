@@ -35,6 +35,25 @@ suite "conn-types effective defaults":
     cfg.maxScramIterations = 1000
     check effectiveMaxScramIterations(cfg) == 1000
 
+suite "conn-types config rendering":
+  # repr of a PgConnection reaches chronos's bearssl C structs, whose importc
+  # names make the generated C invalid; `$` does not exist for a ref object.
+  # Outside ARC/ORC, repr walks the nested config through RTTI, bypassing the
+  # overload.
+  when hasAsyncDispatch and defined(nimV2):
+    test "a connection's repr redacts the nested config credentials":
+      let cfg = ConnConfig(
+        host: "127.0.0.1",
+        user: "alice",
+        password: "S3CRET-PW",
+        sslKey: "-----BEGIN PRIVATE KEY-----\nS3CRET-KEY\n-----END PRIVATE KEY-----",
+      )
+      let rendered = repr(bareConn(cfg))
+      check "password: \"***\"" in rendered
+      check "sslKey: \"***\"" in rendered
+      check "S3CRET-PW" notin rendered
+      check "S3CRET-KEY" notin rendered
+
 suite "conn-types portal and host helpers":
   test "nextPortalName is monotonic under a shared prefix":
     let conn = bareConn()

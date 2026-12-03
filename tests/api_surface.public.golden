@@ -511,6 +511,7 @@ async_postgres/pg_connection.nim	export types.TraceQueryEndData
 async_postgres/pg_connection.nim	export types.TraceQueryStartData
 async_postgres/pg_connection.nim	export types.TraceTransportCloseErrorData
 async_postgres/pg_connection.nim	export types.TransportCloseStage
+async_postgres/pg_connection.nim	export types.`$`
 async_postgres/pg_connection.nim	export types.`listenReconnectMaxAttempts=`
 async_postgres/pg_connection.nim	export types.`listenReconnectMaxBackoff=`
 async_postgres/pg_connection.nim	export types.`notifyMaxQueue=`
@@ -531,6 +532,7 @@ async_postgres/pg_connection.nim	export types.notifyMaxQueue
 async_postgres/pg_connection.nim	export types.notifyMaxQueueBytes
 async_postgres/pg_connection.nim	export types.pid
 async_postgres/pg_connection.nim	export types.port
+async_postgres/pg_connection.nim	export types.repr
 async_postgres/pg_connection.nim	export types.serverParam
 async_postgres/pg_connection.nim	export types.serverParams
 async_postgres/pg_connection.nim	export types.sslEnabled
@@ -814,6 +816,8 @@ async_postgres/pg_connection/types.nim	TransportCloseStage.tcsBaseWriter
 async_postgres/pg_connection/types.nim	TransportCloseStage.tcsTlsReader
 async_postgres/pg_connection/types.nim	TransportCloseStage.tcsTlsWriter
 async_postgres/pg_connection/types.nim	TransportCloseStage.tcsTransport
+async_postgres/pg_connection/types.nim	`$`
+async_postgres/pg_connection/types.nim	`$`#2
 async_postgres/pg_connection/types.nim	`listenReconnectMaxAttempts=`
 async_postgres/pg_connection/types.nim	`listenReconnectMaxBackoff=`
 async_postgres/pg_connection/types.nim	`notifyMaxQueue=`
@@ -834,6 +838,10 @@ async_postgres/pg_connection/types.nim	notifyMaxQueue
 async_postgres/pg_connection/types.nim	notifyMaxQueueBytes
 async_postgres/pg_connection/types.nim	pid
 async_postgres/pg_connection/types.nim	port
+async_postgres/pg_connection/types.nim	repr
+async_postgres/pg_connection/types.nim	repr#2
+async_postgres/pg_connection/types.nim	repr#3
+async_postgres/pg_connection/types.nim	repr#4
 async_postgres/pg_connection/types.nim	serverParam
 async_postgres/pg_connection/types.nim	serverParams
 async_postgres/pg_connection/types.nim	sslEnabled
