@@ -213,8 +213,8 @@ type
     user*: string
     password*: string
       ## Cleartext password (libpq ``password``), held in plaintext in memory.
-      ## DSN parse/validation errors never echo parameter values, but callers
-      ## must not log it either.
+      ## DSN parse/validation errors never echo parameter values, and ``$`` /
+      ## ``repr`` redact this field, but callers must not log it directly.
     credentialsProvider*: CredentialsProvider
       ## Returns the user and password per host instead of the fixed ``user``
       ## and ``password``, e.g. an expiring token (AWS RDS IAM, Microsoft Entra
@@ -288,7 +288,8 @@ type
       ## PKCS#8, PKCS#1 (``RSA PRIVATE KEY``) and SEC1 (``EC PRIVATE KEY``) PEM
       ## are accepted. Must be paired with ``sslCert``. From a DSN's ``sslkey=``
       ## on POSIX, the file must have no group or world permission bits,
-      ## stricter than libpq's ``0640`` for root-owned keys.
+      ## stricter than libpq's ``0640`` for root-owned keys. ``$`` / ``repr``
+      ## redact this field.
     sslSni*: bool
       ## Send TLS SNI (default true; suppressed for IP/empty host). chronos
       ## ignores it: it sends SNI only under `sslVerifyFull`, where BearSSL
@@ -879,6 +880,75 @@ const
     "sslcert and sslkey must be provided together for client certificate auth"
     ## Shared so the wording can't drift between the config-time and
     ## connect-time checks.
+
+proc redactedRepr[T: ConnConfig | ConnCredentials](
+    x: T, typeName: string, withTypeName: static bool
+): string =
+  ## Repr-shaped rendering with the credential fields masked. `$` keeps the
+  ## default object `$` rendering of the other fields, where a value without a
+  ## `$` (a callback) becomes `...`; `repr` keeps `repr`. An empty credential
+  ## stays `""`: whether one is set is what a debugging reader needs.
+  # Fails to compile if a masked field is renamed, instead of leaking it.
+  discard (x.password, (when T is ConnConfig: x.sslKey else: ""))
+  result =
+    if withTypeName:
+      typeName & "("
+    else:
+      "("
+  var first = true
+  for name, value in fieldPairs(x):
+    if not first:
+      result.add(", ")
+    first = false
+    result.add(name)
+    result.add(": ")
+    when name == "password" or name == "sslKey":
+      result.add(if value.len == 0: "\"\"" else: "\"***\"")
+    elif withTypeName:
+      result.add(repr(value))
+    else:
+      when compiles($value):
+        result.addQuoted(value)
+      else:
+        result.add("...")
+  result.add(")")
+
+proc `$`*(config: ConnConfig): string =
+  ## A loggable rendering: a non-empty `password` or `sslKey` is replaced with
+  ## `"***"`, the other fields render as in the default object `$`. Formats
+  ## that read the fields directly (std/json, chronicles) are not redacted.
+  redactedRepr(config, "ConnConfig", false)
+
+proc repr*(config: ConnConfig): string =
+  ## Same redaction as `$` for `ConnConfig`: Nim's default `repr` bypasses `$`
+  ## and would print `password` and `sslKey`. Outside ARC/ORC the `repr` of a
+  ## value containing a `ConnConfig` walks it through RTTI without calling this
+  ## overload and prints both fields; log such values with `$`.
+  redactedRepr(config, "ConnConfig", true)
+
+proc repr*(config: ref ConnConfig | ptr ConnConfig): string =
+  ## The stdlib `repr` of a ref/ptr renders the object without calling
+  ## `repr(ConnConfig)`.
+  if config.isNil:
+    "nil"
+  else:
+    redactedRepr(config[], $typeof(config), true)
+
+proc `$`*(creds: ConnCredentials): string =
+  ## A loggable rendering: a non-empty `password` is replaced with `"***"`.
+  redactedRepr(creds, "ConnCredentials", false)
+
+proc repr*(creds: ConnCredentials): string =
+  ## Same redaction as `$` for `ConnCredentials`, with the same ARC/ORC
+  ## caveat as `repr(ConnConfig)`.
+  redactedRepr(creds, "ConnCredentials", true)
+
+proc repr*(creds: ref ConnCredentials | ptr ConnCredentials): string =
+  ## See `repr(ref ConnConfig)`.
+  if creds.isNil:
+    "nil"
+  else:
+    redactedRepr(creds[], $typeof(creds), true)
 
 proc warnStderr*(msg: string) =
   ## Connection-path warnings must never fail the connection: stderr may be

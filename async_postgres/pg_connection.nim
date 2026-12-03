@@ -70,6 +70,8 @@ export types.ConnCredentials
 export types.CredentialsProvider
 export types.makeCredentialsProvider
 export types.ConnConfig
+export types.`$`
+export types.repr
 export types.PgTracer
 export types.Notification
 export types.NotifyCallback
