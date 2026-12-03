@@ -12,6 +12,15 @@ import ../pg_connection/[types, buffer_io, simple_query]
 import ../pg_types/[copy_rows, copy_out_rows]
 import core, prepared, transaction
 
+proc takeBufferedCopyInError(conn: PgConnection): ref PgQueryError =
+  ## Consume complete messages already in the receive buffer and return the
+  ## server's ErrorResponse, if one is buffered. Call only with no read in
+  ## flight: `nextMessage` also sees the slot a background read reserves.
+  while (let opt = conn.nextMessage(); opt.isSome):
+    if opt.get.kind == bmkErrorResponse:
+      return newPgQueryError(opt.get.errorFields)
+  nil
+
 proc pollCopyInError(
     conn: PgConnection, watch: RecvWatch
 ): Future[ref PgQueryError] {.async.} =
@@ -26,9 +35,9 @@ proc pollCopyInError(
   if not watch.ready:
     return nil
   await watch.take()
-  while (let opt = conn.nextMessage(); opt.isSome):
-    if opt.get.kind == bmkErrorResponse:
-      return newPgQueryError(opt.get.errorFields)
+  let err = conn.takeBufferedCopyInError()
+  if err != nil:
+    return err
   # Only a partial / non-error message buffered so far — resume watching.
   watch.rearm(conn)
   return nil
@@ -63,6 +72,15 @@ proc drainToReadyBestEffort(conn: PgConnection) {.async.} =
     raise e
   except CatchableError:
     discard
+
+proc raiseBufferedCopyInAbort(conn: PgConnection) {.async.} =
+  ## A server can abort in the same read as CopyInResponse. Those bytes are
+  ## already buffered, and a background read would wait for data the server will
+  ## not send again; call before arming the watch to raise that abort.
+  let err = conn.takeBufferedCopyInError()
+  if err != nil:
+    await conn.drainToReadyBestEffort()
+    raise err
 
 proc drainLeftoverToReady(conn: PgConnection) {.async.} =
   ## Drain the protocol-violation ErrorResponse + ReadyForQuery that a
@@ -132,6 +150,8 @@ proc copyInRawImpl(
       discard
 
     return commandTag
+
+  await conn.raiseBufferedCopyInAbort()
 
   # Send CopyData in batches, slicing from the input buffer, while watching for
   # an early server ErrorResponse so a doomed COPY stops streaming instead of
@@ -309,6 +329,8 @@ proc copyInStreamImpl(
       discard
 
     return info
+
+  await conn.raiseBufferedCopyInAbort()
 
   # Pull data from the callback and send as CopyData in batches, watching for an
   # early server ErrorResponse so a doomed COPY stops pulling/streaming instead

@@ -426,3 +426,90 @@ suite "COPY IN final-phase race (stray CopyDone after server abort)":
     waitFor testBody()
     check raised
     check connState == csReady
+
+  test "copyIn detects an abort coalesced with CopyInResponse":
+    var connState: PgConnState
+
+    proc testBody(): Future[string] {.async.} =
+      ## The abort SQLSTATE, or the unexpected error that surfaced instead.
+      let ms = startMockServer()
+      proc serverHandler() {.async.} =
+        let st = await ms.accept()
+        await drainStartupMessage(st)
+        await sendFullHandshake(st)
+        let q = await drainFrontendMessage(st)
+        doAssert q.msgType == 'Q'
+        # CopyInResponse, the abort and ReadyForQuery share one read. Without
+        # draining that read the client waits for bytes the idle server never
+        # sends; close it after a grace period so the test still terminates.
+        await sendBytes(
+          st,
+          buildCopyInResponse() &
+            buildErrorResponse("57014", "canceling statement due to statement timeout") &
+            buildReadyForQuery('I'),
+        )
+        await sleepAsync(milliseconds(300))
+        await closeClient(st)
+
+      let serverFut = serverHandler()
+      let conn = await connect(mockConfig(ms.port))
+      try:
+        discard
+          await conn.copyIn("COPY t FROM STDIN", "abc\n".toBytes()).wait(seconds(5))
+      except PgQueryError as e:
+        result = e.sqlState
+      except CatchableError as e:
+        # An unfixed client waits for a read that never completes and surfaces
+        # the close as a transport failure instead of the buffered abort.
+        result = $e.name & ": " & e.msg
+      connState = conn.state
+      await conn.close()
+      await serverFut
+      await closeServer(ms)
+
+    let outcome = waitFor testBody()
+    check outcome == "57014"
+    check connState == csReady
+
+  test "copyInStream detects an abort coalesced with CopyInResponse":
+    var connState: PgConnState
+    var callbackCalls = 0
+
+    proc testBody(): Future[string] {.async.} =
+      ## The abort SQLSTATE, or the unexpected error that surfaced instead.
+      let ms = startMockServer()
+      proc serverHandler() {.async.} =
+        let st = await ms.accept()
+        await drainStartupMessage(st)
+        await sendFullHandshake(st)
+        let q = await drainFrontendMessage(st)
+        doAssert q.msgType == 'Q'
+        await sendBytes(
+          st,
+          buildCopyInResponse() & buildErrorResponse("23505", "duplicate key value") &
+            buildReadyForQuery('I'),
+        )
+        await sleepAsync(milliseconds(300))
+        await closeClient(st)
+
+      let serverFut = serverHandler()
+      let conn = await connect(mockConfig(ms.port))
+      let cb = makeCopyInCallback:
+        inc callbackCalls
+        @[byte 'a', byte '\n']
+      let fut = conn.copyInStream("COPY t FROM STDIN", cb)
+      try:
+        discard await fut.wait(seconds(5))
+      except PgQueryError as e:
+        result = e.sqlState
+      except CatchableError as e:
+        result = $e.name & ": " & e.msg
+      connState = conn.state
+      await conn.close()
+      await serverFut
+      await closeServer(ms)
+
+    let outcome = waitFor testBody()
+    check outcome == "23505"
+    check callbackCalls == 0 # the buffered abort is known before pulling
+    check connState == csReady
