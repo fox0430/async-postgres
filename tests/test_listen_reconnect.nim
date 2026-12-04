@@ -34,11 +34,6 @@ import mock_pg_server
 import std/importutils
 privateAccess(PgConnection)
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1", port: port, user: "test", database: "test", sslMode: sslDisable
-  )
-
 proc countingProvider(calls: ref int): CredentialsProvider =
   ## Count the calls. Outside the `{.async.}` test bodies, which would take
   ## the `return` as their own.

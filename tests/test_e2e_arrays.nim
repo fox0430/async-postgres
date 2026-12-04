@@ -9,6 +9,7 @@ from ../async_postgres/pg_types/encoding {.all.} import
   pgArrayElemTypes, pgArrayAcceptOids, pgArrayAcceptArrayOids
 
 import e2e_common
+from types_common import jstZone
 
 macro registeredOidGroups(): untyped =
   ## ``(name, accepted element OIDs, their array OIDs)`` per registration.
@@ -62,19 +63,6 @@ type TestPosInt = distinct int32
 pgDomain(TestPosInt, int32)
 
 type TestDomainAt = distinct DateTime
-
-proc jstZone(): Timezone =
-  ## A fixed +09:00 zone, whose wall clock and calendar day differ from UTC's.
-  const west = -9 * 3600
-  proc fromTime(time: Time): ZonedTime {.nimcall, gcsafe, raises: [].} =
-    ZonedTime(isDst: false, utcOffset: west, time: time)
-
-  proc fromAdj(adjTime: Time): ZonedTime {.nimcall, gcsafe, raises: [].} =
-    ZonedTime(
-      isDst: false, utcOffset: west, time: adjTime + initDuration(seconds = west)
-    )
-
-  newTimezone("JST+09", fromTime, fromAdj)
 
 suite "E2E: Array Types":
   test "int4 array roundtrip":

@@ -6,6 +6,8 @@ import ../async_postgres/pg_connection/notify
 import ../async_postgres/pg_connection/simple_query
 import ../async_postgres/pg_connection/types
 import ../async_postgres/pg_types/[core, encoding]
+from mock_pg_server import buildBackendMsg, buildCommandComplete, buildReadyForQuery
+from pool_fixtures import mockConn
 
 privateAccess(PgConnection)
 
@@ -17,6 +19,15 @@ proc parseBackendMessage(buf: var seq[byte]): ParseResult =
   result = parseBackendMessage(buf, consumed)
   if consumed > 0:
     buf = buf[consumed .. ^1]
+
+proc buildDataRowMsg(values: openArray[string]): seq[byte] =
+  var body: seq[byte] = @[]
+  body.addInt16(int16(values.len))
+  for v in values:
+    body.addInt32(int32(v.len))
+    for c in v:
+      body.add(byte(c))
+  buildBackendMsg('D', body)
 
 suite "Byte helpers":
   test "encodeInt16 / decodeInt16 roundtrip":
@@ -802,21 +813,15 @@ suite "CopyData oversized chunk guard":
     check msg.len == 6
 
 suite "Backend decoding":
-  # Helper to build a backend message byte buffer
-  proc buildMsg(msgType: char, body: seq[byte]): seq[byte] =
-    result = @[byte(msgType)]
-    result.addInt32(int32(4 + body.len))
-    result.add(body)
-
   test "AuthenticationOk":
-    var buf = buildMsg('R', @[0'u8, 0, 0, 0])
+    var buf = buildBackendMsg('R', @[0'u8, 0, 0, 0])
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkAuthenticationOk
     check buf.len == 0
 
   test "AuthenticationCleartextPassword":
-    var buf = buildMsg('R', @[0'u8, 0, 0, 3])
+    var buf = buildBackendMsg('R', @[0'u8, 0, 0, 3])
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkAuthenticationCleartextPassword
@@ -825,7 +830,7 @@ suite "Backend decoding":
     var body: seq[byte] = @[]
     body.addInt32(5)
     body.add(@[0xDE'u8, 0xAD, 0xBE, 0xEF])
-    var buf = buildMsg('R', body)
+    var buf = buildBackendMsg('R', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkAuthenticationMD5Password
@@ -836,7 +841,7 @@ suite "Backend decoding":
     body.addInt32(10)
     body.addCString("SCRAM-SHA-256")
     body.add(0'u8) # terminator
-    var buf = buildMsg('R', body)
+    var buf = buildBackendMsg('R', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkAuthenticationSASL
@@ -846,7 +851,7 @@ suite "Backend decoding":
     var body: seq[byte] = @[]
     body.addInt32(11)
     body.add(cast[seq[byte]]("r=nonce,s=salt,i=4096"))
-    var buf = buildMsg('R', body)
+    var buf = buildBackendMsg('R', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkAuthenticationSASLContinue
@@ -856,7 +861,7 @@ suite "Backend decoding":
     var body: seq[byte] = @[]
     body.addInt32(12)
     body.add(cast[seq[byte]]("v=signature"))
-    var buf = buildMsg('R', body)
+    var buf = buildBackendMsg('R', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkAuthenticationSASLFinal
@@ -865,7 +870,7 @@ suite "Backend decoding":
     var body: seq[byte] = @[]
     body.addInt32(42)
     body.addInt32(12345)
-    var buf = buildMsg('K', body)
+    var buf = buildBackendMsg('K', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkBackendKeyData
@@ -878,7 +883,7 @@ suite "Backend decoding":
       body.addInt32(7)
       for i in 0 ..< n:
         body.add(byte(i and 0xFF))
-      var buf = buildMsg('K', body)
+      var buf = buildBackendMsg('K', body)
       let res = parseBackendMessage(buf)
       check res.message.backendPid == 7
       check res.message.backendSecretKey == body[4 .. ^1]
@@ -887,24 +892,24 @@ suite "Backend decoding":
     var body: seq[byte] = @[]
     body.addInt32(7)
     body.add(newSeq[byte](257))
-    var buf = buildMsg('K', body)
+    var buf = buildBackendMsg('K', body)
     expect PgProtocolError:
       discard parseBackendMessage(buf)
 
   test "ReadyForQuery - idle":
-    var buf = buildMsg('Z', @[byte('I')])
+    var buf = buildBackendMsg('Z', @[byte('I')])
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkReadyForQuery
     check res.message.txStatus == tsIdle
 
   test "ReadyForQuery - in transaction":
-    var buf = buildMsg('Z', @[byte('T')])
+    var buf = buildBackendMsg('Z', @[byte('T')])
     let res = parseBackendMessage(buf)
     check res.message.txStatus == tsInTransaction
 
   test "ReadyForQuery - failed transaction":
-    var buf = buildMsg('Z', @[byte('E')])
+    var buf = buildBackendMsg('Z', @[byte('E')])
     let res = parseBackendMessage(buf)
     check res.message.txStatus == tsInFailedTransaction
 
@@ -912,7 +917,7 @@ suite "Backend decoding":
     var body: seq[byte] = @[]
     body.addCString("server_version")
     body.addCString("15.2")
-    var buf = buildMsg('S', body)
+    var buf = buildBackendMsg('S', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkParameterStatus
@@ -929,7 +934,7 @@ suite "Backend decoding":
     body.addInt16(4) # typeSize
     body.addInt32(-1) # typeMod
     body.addInt16(0) # formatCode (text)
-    var buf = buildMsg('T', body)
+    var buf = buildBackendMsg('T', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkRowDescription
@@ -944,7 +949,7 @@ suite "Backend decoding":
     body.addInt32(3) # first column: 3 bytes
     body.add(cast[seq[byte]]("123"))
     body.addInt32(-1) # second column: NULL
-    var buf = buildMsg('D', body)
+    var buf = buildBackendMsg('D', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkDataRow
@@ -962,7 +967,7 @@ suite "Backend decoding":
     body.add(byte('M'))
     body.addCString("relation does not exist")
     body.add(0'u8) # terminator
-    var buf = buildMsg('E', body)
+    var buf = buildBackendMsg('E', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkErrorResponse
@@ -974,44 +979,44 @@ suite "Backend decoding":
   test "CommandComplete":
     var body: seq[byte] = @[]
     body.addCString("INSERT 0 1")
-    var buf = buildMsg('C', body)
+    var buf = buildBackendMsg('C', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkCommandComplete
     check res.message.commandTag == "INSERT 0 1"
 
   test "ParseComplete":
-    var buf = buildMsg('1', @[])
+    var buf = buildBackendMsg('1', @[])
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkParseComplete
 
   test "BindComplete":
-    var buf = buildMsg('2', @[])
+    var buf = buildBackendMsg('2', @[])
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkBindComplete
 
   test "CloseComplete":
-    var buf = buildMsg('3', @[])
+    var buf = buildBackendMsg('3', @[])
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkCloseComplete
 
   test "EmptyQueryResponse":
-    var buf = buildMsg('I', @[])
+    var buf = buildBackendMsg('I', @[])
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkEmptyQueryResponse
 
   test "NoData":
-    var buf = buildMsg('n', @[])
+    var buf = buildBackendMsg('n', @[])
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkNoData
 
   test "PortalSuspended":
-    var buf = buildMsg('s', @[])
+    var buf = buildBackendMsg('s', @[])
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkPortalSuspended
@@ -1023,7 +1028,7 @@ suite "Backend decoding":
     body.add(byte('M'))
     body.addCString("test notice")
     body.add(0'u8)
-    var buf = buildMsg('N', body)
+    var buf = buildBackendMsg('N', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkNoticeResponse
@@ -1034,7 +1039,7 @@ suite "Backend decoding":
     body.addInt32(100) # pid
     body.addCString("my_channel")
     body.addCString("payload data")
-    var buf = buildMsg('A', body)
+    var buf = buildBackendMsg('A', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkNotificationResponse
@@ -1047,7 +1052,7 @@ suite "Backend decoding":
     body.addInt16(2)
     body.addInt32(23) # int4
     body.addInt32(25) # text
-    var buf = buildMsg('t', body)
+    var buf = buildBackendMsg('t', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkParameterDescription
@@ -1059,7 +1064,7 @@ suite "Backend decoding":
     body.addInt16(2)
     body.addInt16(0)
     body.addInt16(0)
-    var buf = buildMsg('G', body)
+    var buf = buildBackendMsg('G', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkCopyInResponse
@@ -1071,7 +1076,7 @@ suite "Backend decoding":
     body.add(1'u8) # binary format
     body.addInt16(1)
     body.addInt16(1)
-    var buf = buildMsg('H', body)
+    var buf = buildBackendMsg('H', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkCopyOutResponse
@@ -1082,7 +1087,7 @@ suite "Backend decoding":
     body.add(2'u8) # neither text(0) nor binary(1)
     body.addInt16(1)
     body.addInt16(0)
-    var buf = buildMsg('G', body)
+    var buf = buildBackendMsg('G', body)
     expect PgProtocolError:
       discard parseBackendMessage(buf)
 
@@ -1091,7 +1096,7 @@ suite "Backend decoding":
     body.add(1'u8) # binary
     body.addInt16(1)
     body.addInt16(2) # neither text(0) nor binary(1)
-    var buf = buildMsg('G', body)
+    var buf = buildBackendMsg('G', body)
     expect PgProtocolError:
       discard parseBackendMessage(buf)
 
@@ -1101,7 +1106,7 @@ suite "Backend decoding":
     body.addInt16(2)
     body.addInt16(0)
     body.addInt16(1)
-    var buf = buildMsg('G', body)
+    var buf = buildBackendMsg('G', body)
     expect PgProtocolError:
       discard parseBackendMessage(buf)
 
@@ -1111,7 +1116,7 @@ suite "Backend decoding":
     body.addInt16(1)
     body.addInt16(1)
     body.add(0'u8) # one byte past the declared column count
-    var buf = buildMsg('H', body)
+    var buf = buildBackendMsg('H', body)
     expect PgProtocolError:
       discard parseBackendMessage(buf)
 
@@ -1125,7 +1130,7 @@ suite "Backend decoding":
       ('s', "PortalSuspended"),
       ('c', "CopyDone"),
     ]:
-      var buf = buildMsg(msgType, @[0x99'u8])
+      var buf = buildBackendMsg(msgType, @[0x99'u8])
       expect PgProtocolError:
         discard parseBackendMessage(buf)
 
@@ -1135,7 +1140,7 @@ suite "Backend decoding":
       var body: seq[byte] = @[]
       body.addInt32(0)
       body.add(0x99'u8)
-      var buf = buildMsg('R', body)
+      var buf = buildBackendMsg('R', body)
       expect PgProtocolError:
         discard parseBackendMessage(buf)
     # AuthenticationCleartextPassword (int32 3) + junk
@@ -1143,7 +1148,7 @@ suite "Backend decoding":
       var body: seq[byte] = @[]
       body.addInt32(3)
       body.add(0x99'u8)
-      var buf = buildMsg('R', body)
+      var buf = buildBackendMsg('R', body)
       expect PgProtocolError:
         discard parseBackendMessage(buf)
     # AuthenticationMD5Password (int32 5 + 4-byte salt) + junk
@@ -1152,7 +1157,7 @@ suite "Backend decoding":
       body.addInt32(5)
       body.add(@[0xDE'u8, 0xAD, 0xBE, 0xEF])
       body.add(0x99'u8)
-      var buf = buildMsg('R', body)
+      var buf = buildBackendMsg('R', body)
       expect PgProtocolError:
         discard parseBackendMessage(buf)
     # AuthenticationSASL (single mechanism) + junk
@@ -1162,7 +1167,7 @@ suite "Backend decoding":
       body.addCString("SCRAM-SHA-256")
       body.add(0'u8) # terminator
       body.add(0x99'u8)
-      var buf = buildMsg('R', body)
+      var buf = buildBackendMsg('R', body)
       expect PgProtocolError:
         discard parseBackendMessage(buf)
     # AuthenticationSASL (multiple mechanisms) + junk
@@ -1173,7 +1178,7 @@ suite "Backend decoding":
       body.addCString("SCRAM-SHA-512")
       body.add(0'u8) # terminator
       body.add(0x99'u8)
-      var buf = buildMsg('R', body)
+      var buf = buildBackendMsg('R', body)
       expect PgProtocolError:
         discard parseBackendMessage(buf)
     # BackendKeyData has no trailer: past the pid, every byte is key (3.2).
@@ -1182,12 +1187,12 @@ suite "Backend decoding":
       var body: seq[byte] = @[]
       body.addCString("SELECT 1")
       body.add(0x99'u8)
-      var buf = buildMsg('C', body)
+      var buf = buildBackendMsg('C', body)
       expect PgProtocolError:
         discard parseBackendMessage(buf)
     # ReadyForQuery + junk
     block:
-      var buf = buildMsg('Z', @[byte('I'), 0x99'u8])
+      var buf = buildBackendMsg('Z', @[byte('I'), 0x99'u8])
       expect PgProtocolError:
         discard parseBackendMessage(buf)
     # ParameterStatus + junk
@@ -1196,7 +1201,7 @@ suite "Backend decoding":
       body.addCString("client_encoding")
       body.addCString("UTF8")
       body.add(0x99'u8)
-      var buf = buildMsg('S', body)
+      var buf = buildBackendMsg('S', body)
       expect PgProtocolError:
         discard parseBackendMessage(buf)
     # RowDescription (0 fields) + junk
@@ -1204,7 +1209,7 @@ suite "Backend decoding":
       var body: seq[byte] = @[]
       body.addInt16(0)
       body.add(0x99'u8)
-      var buf = buildMsg('T', body)
+      var buf = buildBackendMsg('T', body)
       expect PgProtocolError:
         discard parseBackendMessage(buf)
     # DataRow (0 cols) + junk
@@ -1212,7 +1217,7 @@ suite "Backend decoding":
       var body: seq[byte] = @[]
       body.addInt16(0)
       body.add(0x99'u8)
-      var buf = buildMsg('D', body)
+      var buf = buildBackendMsg('D', body)
       expect PgProtocolError:
         discard parseBackendMessage(buf)
     # ParameterDescription (0 params) + junk
@@ -1220,7 +1225,7 @@ suite "Backend decoding":
       var body: seq[byte] = @[]
       body.addInt16(0)
       body.add(0x99'u8)
-      var buf = buildMsg('t', body)
+      var buf = buildBackendMsg('t', body)
       expect PgProtocolError:
         discard parseBackendMessage(buf)
     # ErrorResponse after terminator + junk
@@ -1234,7 +1239,7 @@ suite "Backend decoding":
       body.addCString("boom")
       body.add(0'u8) # field terminator
       body.add(0x99'u8)
-      var buf = buildMsg('E', body)
+      var buf = buildBackendMsg('E', body)
       expect PgProtocolError:
         discard parseBackendMessage(buf)
     # NotificationResponse + junk
@@ -1244,7 +1249,7 @@ suite "Backend decoding":
       body.addCString("chan")
       body.addCString("payload")
       body.add(0x99'u8)
-      var buf = buildMsg('A', body)
+      var buf = buildBackendMsg('A', body)
       expect PgProtocolError:
         discard parseBackendMessage(buf)
     # NegotiateProtocolVersion (0 options) + junk
@@ -1253,19 +1258,19 @@ suite "Backend decoding":
       body.addInt32(0)
       body.addInt32(0)
       body.add(0x99'u8)
-      var buf = buildMsg('v', body)
+      var buf = buildBackendMsg('v', body)
       expect PgProtocolError:
         discard parseBackendMessage(buf)
 
   test "CopyData":
-    var buf = buildMsg('d', @[1'u8, 2, 3])
+    var buf = buildBackendMsg('d', @[1'u8, 2, 3])
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkCopyData
     check res.message.copyData == @[1'u8, 2, 3]
 
   test "CopyDone":
-    var buf = buildMsg('c', @[])
+    var buf = buildBackendMsg('c', @[])
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkCopyDone
@@ -1274,7 +1279,7 @@ suite "Backend decoding":
     var body: seq[byte] = @[]
     body.addInt32(196608) # full version number, as the server sends it
     body.addInt32(0) # zero unrecognised options
-    var buf = buildMsg('v', body)
+    var buf = buildBackendMsg('v', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkNegotiateProtocolVersion
@@ -1287,7 +1292,7 @@ suite "Backend decoding":
     body.addInt32(2)
     body.addCString("_pq_.foo")
     body.addCString("_pq_.bar")
-    var buf = buildMsg('v', body)
+    var buf = buildBackendMsg('v', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkNegotiateProtocolVersion
@@ -1297,7 +1302,7 @@ suite "Backend decoding":
   test "NegotiateProtocolVersion: body too short raises":
     var body: seq[byte] = @[]
     body.addInt32(0) # only 4 of the required 8 header bytes
-    var buf = buildMsg('v', body)
+    var buf = buildBackendMsg('v', body)
     expect PgProtocolError:
       discard parseBackendMessage(buf)
 
@@ -1305,7 +1310,7 @@ suite "Backend decoding":
     var body: seq[byte] = @[]
     body.addInt32(0)
     body.addInt32(-1)
-    var buf = buildMsg('v', body)
+    var buf = buildBackendMsg('v', body)
     expect PgProtocolError:
       discard parseBackendMessage(buf)
 
@@ -1313,7 +1318,7 @@ suite "Backend decoding":
     var body: seq[byte] = @[]
     body.addInt32(0)
     body.addInt32(int32.high) # would need billions of trailing CStrings
-    var buf = buildMsg('v', body)
+    var buf = buildBackendMsg('v', body)
     expect PgProtocolError:
       discard parseBackendMessage(buf)
 
@@ -1325,7 +1330,7 @@ suite "Backend decoding":
     body.addInt32(int32(n))
     for _ in 0 ..< n:
       body.add(0'u8)
-    var buf = buildMsg('v', body)
+    var buf = buildBackendMsg('v', body)
     expect PgProtocolError:
       discard parseBackendMessage(buf)
 
@@ -1336,7 +1341,7 @@ suite "Backend decoding":
     body.addInt32(int32(n))
     for _ in 0 ..< n:
       body.add(0'u8)
-    var buf = buildMsg('v', body)
+    var buf = buildBackendMsg('v', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.unrecognizedOptions.len == n
@@ -1346,7 +1351,7 @@ suite "Backend decoding":
     body.addInt32(0)
     body.addInt32(1)
     body.add(cast[seq[byte]]("_pq_.foo")) # missing NUL terminator
-    var buf = buildMsg('v', body)
+    var buf = buildBackendMsg('v', body)
     expect PgProtocolError:
       discard parseBackendMessage(buf)
 
@@ -1369,19 +1374,14 @@ suite "Incomplete data handling":
     check buf.len == 7 # buffer unchanged
 
 suite "Consecutive messages":
-  proc buildMsg(msgType: char, body: seq[byte]): seq[byte] =
-    result = @[byte(msgType)]
-    result.addInt32(int32(4 + body.len))
-    result.add(body)
-
   test "parse multiple messages from single buffer":
     var buf: seq[byte] = @[]
     # First: ParseComplete ('1')
-    buf.add(buildMsg('1', @[]))
+    buf.add(buildBackendMsg('1', @[]))
     # Second: BindComplete ('2')
-    buf.add(buildMsg('2', @[]))
+    buf.add(buildBackendMsg('2', @[]))
     # Third: ReadyForQuery
-    buf.add(buildMsg('Z', @[byte('I')]))
+    buf.add(buildBackendMsg('Z', @[byte('I')]))
 
     let r1 = parseBackendMessage(buf)
     check r1.state == psComplete
@@ -1606,15 +1606,10 @@ suite "Utility":
       check typeByte(kind) == wire[kind]
 
 suite "Backend decoding - edge cases":
-  proc buildMsg(msgType: char, body: seq[byte]): seq[byte] =
-    result = @[byte(msgType)]
-    result.addInt32(int32(4 + body.len))
-    result.add(body)
-
   test "RowDescription with 0 fields":
     var body: seq[byte] = @[]
     body.addInt16(0)
-    var buf = buildMsg('T', body)
+    var buf = buildBackendMsg('T', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkRowDescription
@@ -1639,7 +1634,7 @@ suite "Backend decoding - edge cases":
     body.addInt16(-1) # typeSize (variable)
     body.addInt32(-1) # typeMod
     body.addInt16(0) # formatCode
-    var buf = buildMsg('T', body)
+    var buf = buildBackendMsg('T', body)
     let res = parseBackendMessage(buf)
     check res.message.fields.len == 2
     check res.message.fields[0].name == "col_a"
@@ -1652,7 +1647,7 @@ suite "Backend decoding - edge cases":
   test "DataRow with 0 columns":
     var body: seq[byte] = @[]
     body.addInt16(0)
-    var buf = buildMsg('D', body)
+    var buf = buildBackendMsg('D', body)
     let res = parseBackendMessage(buf)
     check res.message.kind == bmkDataRow
     check res.message.columns.len == 0
@@ -1662,7 +1657,7 @@ suite "Backend decoding - edge cases":
     body.addInt16(2)
     body.addInt32(0) # empty string (NOT NULL)
     body.addInt32(-1) # NULL
-    var buf = buildMsg('D', body)
+    var buf = buildBackendMsg('D', body)
     let res = parseBackendMessage(buf)
     check res.message.columns[0].isSome
     check res.message.columns[0].get.len == 0
@@ -1674,7 +1669,7 @@ suite "Backend decoding - edge cases":
     let largeData = newSeq[byte](1000)
     body.addInt32(int32(largeData.len))
     body.add(largeData)
-    var buf = buildMsg('D', body)
+    var buf = buildBackendMsg('D', body)
     let res = parseBackendMessage(buf)
     check res.message.columns[0].get.len == 1000
 
@@ -1682,7 +1677,7 @@ suite "Backend decoding - edge cases":
     var body: seq[byte] = @[]
     body.addInt16(1)
     body.addInt32(-2) # invalid: only -1 (NULL) is valid
-    var buf = buildMsg('D', body)
+    var buf = buildBackendMsg('D', body)
     expect PgProtocolError:
       discard parseBackendMessage(buf)
 
@@ -1692,7 +1687,7 @@ suite "Backend decoding - edge cases":
     body.addInt32(3)
     body.add(cast[seq[byte]]("abc"))
     body.addInt32(-1)
-    let buf = buildMsg('D', body)
+    let buf = buildBackendMsg('D', body)
     var consumed: int
     let res = parseBackendMessage(buf, consumed, skipDataRow = true)
     check res.state == psDataRow
@@ -1703,7 +1698,7 @@ suite "Backend decoding - edge cases":
     body.addInt16(1)
     body.addInt32(2)
     body.add(cast[seq[byte]]("hi"))
-    let buf = buildMsg('D', body)
+    let buf = buildBackendMsg('D', body)
     var consumed: int
     let rd = newRowData(1'i16)
     let res = parseBackendMessage(buf, consumed, rd, skipDataRow = true)
@@ -1718,7 +1713,7 @@ suite "Backend decoding - edge cases":
     body.addInt16(1)
     body.addInt32(2)
     body.add(cast[seq[byte]]("hi"))
-    let buf = buildMsg('D', body)
+    let buf = buildBackendMsg('D', body)
     var consumed: int
     let res = parseBackendMessage(buf, consumed) # default skipDataRow = false
     check res.state == psComplete
@@ -1727,14 +1722,14 @@ suite "Backend decoding - edge cases":
     check cast[string](res.message.columns[0].get) == "hi"
 
   test "unknown message type raises PgProtocolError":
-    var buf = buildMsg('?', @[0'u8])
+    var buf = buildBackendMsg('?', @[0'u8])
     expect PgProtocolError:
       discard parseBackendMessage(buf)
 
   test "unknown authentication type raises PgProtocolError":
     var body: seq[byte] = @[]
     body.addInt32(99) # unknown auth type
-    var buf = buildMsg('R', body)
+    var buf = buildBackendMsg('R', body)
     expect PgProtocolError:
       discard parseBackendMessage(buf)
 
@@ -1763,7 +1758,7 @@ suite "Backend decoding - edge cases":
     # Build a CommandComplete ("C") of total size = 1 + 4 + 4 = 9 bytes.
     var body: seq[byte] = @[]
     body.addCString("OK")
-    var buf = buildMsg('C', body)
+    var buf = buildBackendMsg('C', body)
     var consumed: int
     let res = parseBackendMessage(buf, consumed, nil, buf.len)
     check res.state == psComplete
@@ -1775,7 +1770,7 @@ suite "Backend decoding - edge cases":
     body.addCString("SCRAM-SHA-256")
     body.addCString("SCRAM-SHA-512")
     body.add(0'u8)
-    var buf = buildMsg('R', body)
+    var buf = buildBackendMsg('R', body)
     let res = parseBackendMessage(buf)
     check res.message.saslMechanisms == @["SCRAM-SHA-256", "SCRAM-SHA-512"]
 
@@ -1784,7 +1779,7 @@ suite "Backend decoding - edge cases":
     body.addInt32(55)
     body.addCString("channel")
     body.addCString("")
-    var buf = buildMsg('A', body)
+    var buf = buildBackendMsg('A', body)
     let res = parseBackendMessage(buf)
     check res.message.notifChannel == "channel"
     check res.message.notifPayload == ""
@@ -1812,7 +1807,7 @@ suite "Backend decoding - edge cases":
     body.add(byte('R'))
     body.addCString("_bt_check_unique")
     body.add(0'u8)
-    var buf = buildMsg('E', body)
+    var buf = buildBackendMsg('E', body)
     let res = parseBackendMessage(buf)
     check res.message.errorFields.len == 10
     check getErrorField(res.message.errorFields, 'C') == "23505"
@@ -1823,7 +1818,7 @@ suite "Backend decoding - edge cases":
     for tag in ["SELECT 100", "INSERT 0 5", "UPDATE 3", "DELETE 1", "CREATE TABLE"]:
       var body: seq[byte] = @[]
       body.addCString(tag)
-      var buf = buildMsg('C', body)
+      var buf = buildBackendMsg('C', body)
       let res = parseBackendMessage(buf)
       check res.message.commandTag == tag
 
@@ -1834,7 +1829,7 @@ suite "Backend decoding - edge cases":
     body.addInt16(1)
     body.addInt16(0)
     body.addInt16(1)
-    var buf = buildMsg('G', body)
+    var buf = buildBackendMsg('G', body)
     let res = parseBackendMessage(buf)
     check res.message.copyFormat == cfBinary
     check res.message.copyColumnFormats == @[1'i16, 0, 1]
@@ -1853,7 +1848,7 @@ suite "Backend decoding - edge cases":
       body.add(byte('S'))
       body.addCString("x")
     body.add(0'u8)
-    var buf = buildMsg('E', body)
+    var buf = buildBackendMsg('E', body)
     expect PgProtocolError:
       discard parseBackendMessage(buf)
 
@@ -1863,7 +1858,7 @@ suite "Backend decoding - edge cases":
       body.add(byte('S'))
       body.addCString("x")
     body.add(0'u8)
-    var buf = buildMsg('N', body)
+    var buf = buildBackendMsg('N', body)
     expect PgProtocolError:
       discard parseBackendMessage(buf)
 
@@ -1873,7 +1868,7 @@ suite "Backend decoding - edge cases":
     for i in 0 .. MaxSaslMechanisms:
       body.addCString("MECH-" & $i)
     body.add(0'u8)
-    var buf = buildMsg('R', body)
+    var buf = buildBackendMsg('R', body)
     expect PgProtocolError:
       discard parseBackendMessage(buf)
 
@@ -1916,30 +1911,6 @@ suite "receive buffer accessors":
     check conn.recvBufLen() == 0
 
 suite "nextMessage recvBufStart update":
-  proc buildMsg(msgType: char, body: seq[byte]): seq[byte] =
-    result = @[byte(msgType)]
-    result.addInt32(int32(4 + body.len))
-    result.add(body)
-
-  proc buildDataRowMsg(values: openArray[string]): seq[byte] =
-    var body: seq[byte] = @[]
-    body.addInt16(int16(values.len))
-    for v in values:
-      body.addInt32(int32(v.len))
-      for c in v:
-        body.add(byte(c))
-    buildMsg('D', body)
-
-  proc mockConn(): PgConnection =
-    PgConnection(
-      recvBuf: @[],
-      recvBufStart: 0,
-      state: csReady,
-      txStatus: tsIdle,
-      serverParams: initTable[string, string](),
-      createdAt: Moment.now(),
-    )
-
   test "recvBufStart advances past DataRows on exception":
     var conn = mockConn()
     let validRow = buildDataRowMsg(["hello"])
@@ -1947,7 +1918,7 @@ suite "nextMessage recvBufStart update":
     var badBody: seq[byte] = @[]
     badBody.addInt16(1)
     badBody.addInt32(-2) # invalid column length
-    let badRow = buildMsg('D', badBody)
+    let badRow = buildBackendMsg('D', badBody)
 
     conn.recvBuf = validRow & badRow
     conn.recvBufStart = 0
@@ -1969,7 +1940,7 @@ suite "nextMessage recvBufStart update":
     for c in "SELECT 2":
       ccBody.add(byte(c))
     ccBody.add(0'u8)
-    let cc = buildMsg('C', ccBody)
+    let cc = buildBackendMsg('C', ccBody)
 
     conn.recvBuf = row1 & row2 & cc
     conn.recvBufStart = 0
@@ -1984,37 +1955,6 @@ suite "nextMessage recvBufStart update":
     check conn.recvBufStart == row1.len + row2.len + cc.len
 
 suite "nextMessage skipDataRow":
-  proc buildMsg(msgType: char, body: seq[byte]): seq[byte] =
-    result = @[byte(msgType)]
-    result.addInt32(int32(4 + body.len))
-    result.add(body)
-
-  proc buildDataRowMsg(values: openArray[string]): seq[byte] =
-    var body: seq[byte] = @[]
-    body.addInt16(int16(values.len))
-    for v in values:
-      body.addInt32(int32(v.len))
-      for c in v:
-        body.add(byte(c))
-    buildMsg('D', body)
-
-  proc buildCommandComplete(tag: string): seq[byte] =
-    var body: seq[byte] = @[]
-    for c in tag:
-      body.add(byte(c))
-    body.add(0'u8)
-    buildMsg('C', body)
-
-  proc mockConn(): PgConnection =
-    PgConnection(
-      recvBuf: @[],
-      recvBufStart: 0,
-      state: csReady,
-      txStatus: tsIdle,
-      serverParams: initTable[string, string](),
-      createdAt: Moment.now(),
-    )
-
   test "skipDataRow=true skips a DataRow and surfaces the next non-DataRow":
     var conn = mockConn()
     let row = buildDataRowMsg(["hello"])
@@ -2115,30 +2055,6 @@ suite "nextMessage skipDataRow":
     check conn.recvBufStart == row.len
 
 suite "nextMessage onRow requires onRowError":
-  proc buildMsg(msgType: char, body: seq[byte]): seq[byte] =
-    result = @[byte(msgType)]
-    result.addInt32(int32(4 + body.len))
-    result.add(body)
-
-  proc buildDataRowMsg(values: openArray[string]): seq[byte] =
-    var body: seq[byte] = @[]
-    body.addInt16(int16(values.len))
-    for v in values:
-      body.addInt32(int32(v.len))
-      for c in v:
-        body.add(byte(c))
-    buildMsg('D', body)
-
-  proc mockConn(): PgConnection =
-    PgConnection(
-      recvBuf: @[],
-      recvBufStart: 0,
-      state: csReady,
-      txStatus: tsIdle,
-      serverParams: initTable[string, string](),
-      createdAt: Moment.now(),
-    )
-
   test "onRow without onRowError raises PgProtocolError, connection stays open":
     var conn = mockConn()
     conn.recvBuf = buildDataRowMsg(["hello"])
@@ -2167,30 +2083,11 @@ suite "nextMessage onRow requires onRowError":
 suite "nextMessage ParameterStatus bounds":
   ## hostile distinct-key / byte flooding of ParameterStatus must fail-closed
   ## under MaxServerParams / MaxServerParamsBytes (updates to existing keys stay OK).
-  proc buildMsg(msgType: char, body: seq[byte]): seq[byte] =
-    result = @[byte(msgType)]
-    result.addInt32(int32(4 + body.len))
-    result.add(body)
-
   proc buildParameterStatusMsg(name, value: string): seq[byte] =
     var body: seq[byte] = @[]
     body.addCString(name)
     body.addCString(value)
-    buildMsg('S', body)
-
-  proc buildReadyForQuery(): seq[byte] =
-    buildMsg('Z', @[byte('I')])
-
-  proc mockConn(): PgConnection =
-    PgConnection(
-      recvBuf: @[],
-      recvBufStart: 0,
-      state: csReady,
-      txStatus: tsIdle,
-      serverParams: initTable[string, string](),
-      serverParamsBytes: 0,
-      createdAt: Moment.now(),
-    )
+    buildBackendMsg('S', body)
 
   test "records ParameterStatus under the caps":
     var conn = mockConn()
@@ -3267,16 +3164,6 @@ suite "Connection-level send-buffer builders equal the buffer-level builders":
   ## The `conn.addX` overloads must forward every argument to the buffer-level
   ## builders: a dropped default or a swapped overload would only surface on a
   ## live connection. Each test builds the same bytes both ways and compares.
-  proc mockConn(): PgConnection =
-    PgConnection(
-      recvBuf: @[],
-      recvBufStart: 0,
-      state: csReady,
-      txStatus: tsIdle,
-      serverParams: initTable[string, string](),
-      createdAt: Moment.now(),
-    )
-
   test "addParse/addBind/addDescribe/addExecute/addClose/addSync/addFlush forward":
     var buf: seq[byte]
     buf.addParse("s1", "SELECT $1, $2", [OidInt4, OidText])

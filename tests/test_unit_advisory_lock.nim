@@ -13,17 +13,6 @@ import mock_pg_server
 
 privateAccess(PgConnection)
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1", port: port, user: "test", database: "test", sslMode: sslDisable
-  )
-
-proc drainOneExtended(client: MockClient) {.async.} =
-  while true:
-    let (t, _) = await drainFrontendMessage(client)
-    if t == 'S':
-      break
-
 proc boolReply(v: bool): seq[byte] =
   let text = if v: "t" else: "f"
   buildBackendMsg('1', @[]) & buildBackendMsg('2', @[]) &

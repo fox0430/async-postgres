@@ -4,13 +4,9 @@ import ../async_postgres/[async_backend, pg_errors, pg_protocol]
 import ../async_postgres/pg_connection/types
 import ../async_postgres/pg_replication {.all.}
 
-privateAccess(PgConnection)
+from mock_pg_server import buildBackendMsg
 
-proc buildBackendMsg(msgType: char, body: seq[byte]): seq[byte] =
-  ## Helper to build a raw backend message from type char + body bytes
-  result.add(byte(msgType))
-  result.addInt32(int32(body.len + 4))
-  result.add(body)
+privateAccess(PgConnection)
 
 suite "LSN":
   test "parseLsn / $ roundtrip":

@@ -6,15 +6,7 @@ import std/unittest
 
 import ../async_postgres/[pg_errors, pg_protocol, pg_replication]
 
-proc cstr(buf: var seq[byte], s: string) =
-  for c in s:
-    buf.add(byte(c))
-  buf.add(0'u8)
-
-proc streamStart(xid: int32, first = true): seq[byte] =
-  result.add(byte('S'))
-  result.addInt32(xid)
-  result.add(if first: 1'u8 else: 0'u8)
+import pgoutput_fixtures
 
 proc streamStop(): seq[byte] =
   @[byte('E')]
@@ -50,26 +42,6 @@ proc withXid(xid: int32, msg: seq[byte]): seq[byte] =
   result.add(msg[0])
   result.addInt32(xid)
   result.add(msg[1 ..^ 1])
-
-proc relation(id: int32, ns: string, cols: openArray[string]): seq[byte] =
-  result.add(byte('R'))
-  result.addInt32(id)
-  result.cstr(ns)
-  result.cstr("t")
-  result.add(byte('d'))
-  result.addInt16(int16(cols.len))
-  for c in cols:
-    result.add(0'u8)
-    result.cstr(c)
-    result.addInt32(23)
-    result.addInt32(-1)
-
-proc insert(id: int32): seq[byte] =
-  result.add(byte('I'))
-  result.addInt32(id)
-  result.add(byte('N'))
-  result.addInt16(1)
-  result.add(byte('n'))
 
 proc origin(): seq[byte] =
   result.add(byte('O'))

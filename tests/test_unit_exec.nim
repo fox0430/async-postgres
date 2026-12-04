@@ -9,17 +9,6 @@ import
 
 import mock_pg_server
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1", port: port, user: "test", database: "test", sslMode: sslDisable
-  )
-
-proc drainOneExtended(client: MockClient) {.async.} =
-  while true:
-    let (t, _) = await drainFrontendMessage(client)
-    if t == 'S':
-      break
-
 proc execReply(tag: string): seq[byte] =
   buildBackendMsg('1', @[]) & buildBackendMsg('2', @[]) & buildCommandComplete(tag) &
     buildReadyForQuery('I')

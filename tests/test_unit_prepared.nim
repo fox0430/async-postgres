@@ -8,17 +8,6 @@ import ../async_postgres/[async_backend, pg_client, pg_connection, pg_protocol]
 
 import mock_pg_server
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1", port: port, user: "test", database: "test", sslMode: sslDisable
-  )
-
-proc drainUntilSync(client: MockClient) {.async.} =
-  while true:
-    let (t, _) = await drainFrontendMessage(client)
-    if t == 'S':
-      break
-
 suite "prepared: validation (no server)":
   test "empty name is rejected":
     proc t() {.async.} =
@@ -71,7 +60,7 @@ suite "prepared: mock round trip":
       proc serve() {.async.} =
         let client = await acceptAndReady(ms)
         # prepare: Parse + Describe(statement) + Sync.
-        await drainUntilSync(client)
+        await drainOneExtended(client)
         await client.sendBytes(
           buildBackendMsg('1', @[]) & # ParseComplete
           buildRowDescriptionFields(@[("v", 25'i32, -1'i16)]) & buildReadyForQuery('I')
@@ -80,13 +69,13 @@ suite "prepared: mock round trip":
         # prepared execute; reply CommandComplete + ReadyForQuery is enough
         # when the statement reported NoData... here RowDescription was
         # reported, so include a DataRow-free CommandComplete.
-        await drainUntilSync(client)
+        await drainOneExtended(client)
         await client.sendBytes(
           buildBackendMsg('2', @[]) & # BindComplete
           buildCommandComplete("SELECT 1") & buildReadyForQuery('I')
         )
         # close: Close + Sync.
-        await drainUntilSync(client)
+        await drainOneExtended(client)
         await client.sendBytes(buildBackendMsg('3', @[]) & buildReadyForQuery('I'))
         discard await drainFrontendMessage(client) # Terminate
         await closeClient(client)
@@ -111,7 +100,7 @@ suite "prepared: mock round trip":
       let ms = startMockServer()
       proc serve() {.async.} =
         let client = await acceptAndReady(ms)
-        await drainUntilSync(client)
+        await drainOneExtended(client)
         await client.sendBytes(
           buildErrorResponse("42601", "syntax error") & buildReadyForQuery('E')
         )
@@ -141,14 +130,14 @@ suite "prepared: mock round trip":
       proc serve() {.async.} =
         let client = await acceptAndReady(ms)
         # prepare: the statement describes itself as returning no rows.
-        await drainUntilSync(client)
+        await drainOneExtended(client)
         let describeReply =
           buildBackendMsg('1', @[]) & buildBackendMsg('n', @[]) & buildReadyForQuery(
             'I'
           )
         await client.sendBytes(describeReply)
         # execute: a row with no RowData bound anywhere.
-        await drainUntilSync(client)
+        await drainOneExtended(client)
         await client.sendBytes(
           buildBackendMsg('2', @[]) & buildDataRowText(["1"]) &
             buildCommandComplete("SELECT 1") & buildReadyForQuery('I')

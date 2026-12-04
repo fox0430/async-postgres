@@ -21,16 +21,6 @@ from ../async_postgres/pg_connection/types import recvBufLen
 
 import ./mock_pg_server
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1",
-    port: port,
-    user: "test",
-    database: "test",
-    password: "pencil",
-    sslMode: sslDisable,
-  )
-
 proc buildCopyInResponse*(): seq[byte] =
   ## CopyInResponse: format(0=text) + numCols(0).
   var body: seq[byte]

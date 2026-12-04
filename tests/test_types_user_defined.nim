@@ -512,15 +512,6 @@ suite "Composite binary encoder/decoder":
     check decoded.len == 0
 
 suite "User-defined composite":
-  template msgOf(body: untyped): string =
-    block:
-      var msg = ""
-      try:
-        discard body
-      except PgTypeError as e:
-        msg = e.msg
-      msg
-
   test "pgComposite generates toPgParam with OID 0":
     let p = toPgParam(PointRecord(x: 1.5, y: 2.5))
     check p.oid == 0'i32
@@ -958,15 +949,6 @@ suite "User-defined composite":
     check msgOf(getComposite[PointRecord](bin, 0)) == "Column 0 is NULL"
 
 suite "Composite field types":
-  template msgOf(body: untyped): string =
-    block:
-      var msg = ""
-      try:
-        discard body
-      except PgTypeError as e:
-        msg = e.msg
-      msg
-
   proc tsVectorLexeme(lexeme: string, position: int16): seq[byte] =
     ## Binary tsvector with one lexeme at one position.
     result.add(@(toBE32(1'i32)))
@@ -983,18 +965,6 @@ suite "Composite field types":
     result.add(0'u8) # no prefix
     result.add(toBytes(lexeme))
     result.add(0'u8)
-
-  proc jstZone(): Timezone =
-    const west = -9 * 3600
-    proc fromTime(time: Time): ZonedTime {.nimcall, gcsafe, raises: [].} =
-      ZonedTime(isDst: false, utcOffset: west, time: time)
-
-    proc fromAdj(adjTime: Time): ZonedTime {.nimcall, gcsafe, raises: [].} =
-      ZonedTime(
-        isDst: false, utcOffset: west, time: adjTime + initDuration(seconds = west)
-      )
-
-    newTimezone("JST+09", fromTime, fromAdj)
 
   proc sampleArrays(): ArrayFieldsRecord =
     ArrayFieldsRecord(

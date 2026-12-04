@@ -10,11 +10,6 @@ import ../async_postgres/[async_backend, pg_client, pg_connection, pg_protocol]
 
 import mock_pg_server
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1", port: port, user: "test", database: "test", sslMode: sslDisable
-  )
-
 proc readSimpleQuery(client: MockClient): Future[string] {.async.} =
   let m = await drainFrontendMessage(client)
   doAssert m.msgType == 'Q'
@@ -453,17 +448,10 @@ suite "transaction: a full-range deadline":
     waitFor t()
 
 when hasAsyncDispatch:
-  from std/os import sleep
-
   # A body that fails after `wait` saw the deadline but before it resumed: the
   # default orphan hook cleared that failure, so the timeout handler took the
   # body for completed and the macro returned as if it had committed.
   suite "transaction: a body failing on its deadline's tick":
-    proc blockPast(deadline: Moment) =
-      ## Block the event loop until `deadline` has passed, so every timer due by
-      ## then fires in the next poll, in deadline order.
-      sleep(max(0, toMilliseconds(deadline - Moment.now())) + 50)
-
     proc serveBeginRollback(
         ms: MockServer, queries: ref seq[string]
     ): Future[void] {.async.} =

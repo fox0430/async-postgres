@@ -75,11 +75,6 @@ proc serve(ms: MockServer, sc: Script, params: seq[(string, string)] = @[]) {.as
     discard
   await closeClient(st)
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1", port: port, user: "test", database: "test", sslMode: sslDisable
-  )
-
 template eventually(cond: untyped): bool =
   ## `cond` within 5 s, polled.
   block:

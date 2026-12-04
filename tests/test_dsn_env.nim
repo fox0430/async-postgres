@@ -8,6 +8,9 @@ import ../async_postgres/[async_backend, pg_connection]
 import ../async_postgres/pg_connection/dsn {.all.}
 import ../async_postgres/pg_connection/types
 from ../async_postgres/pg_protocol import PgProtocolVersion
+
+import dsn_fixtures
+
 when defined(posix):
   from std/posix import geteuid
 
@@ -51,11 +54,6 @@ proc countingEnv(sysDir: string, calls: ref int): DsnEnv =
       inc calls[]
       ("alice", sysDir / "nohome"),
   )
-
-proc dsnQuote(s: string): string =
-  ## `s` as a quoted DSN value: a Windows path's backslashes would otherwise
-  ## be read as escapes.
-  "'" & s.replace("\\", "\\\\").replace("'", "\\'") & "'"
 
 proc parseError(dsn: string, env: DsnEnv): string =
   try:

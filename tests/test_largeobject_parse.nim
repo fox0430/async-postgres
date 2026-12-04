@@ -19,18 +19,6 @@ import mock_pg_server
 
 privateAccess(LargeObject)
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1", port: port, user: "test", database: "test", sslMode: sslDisable
-  )
-
-proc drainUntilSync(client: MockClient) {.async.} =
-  ## Consume one extended-query round trip (Parse/Describe/Bind/Execute/Sync).
-  while true:
-    let (msgType, _) = await drainFrontendMessage(client)
-    if msgType == 'S':
-      break
-
 proc buildScalarResult(value, tag: string): seq[byte] =
   ## Extended-protocol reply carrying a single text-format int4 row.
   result.add(buildBackendMsg('1', @[])) # ParseComplete
@@ -44,7 +32,7 @@ proc serveReplies(ms: MockServer, replies: seq[seq[byte]]) {.async.} =
   ## Answer each extended query with the corresponding raw reply.
   let client = await acceptAndReady(ms)
   for reply in replies:
-    await drainUntilSync(client)
+    await drainOneExtended(client)
     await sendBytes(client, reply)
   await closeClient(client)
 
@@ -268,7 +256,7 @@ suite "Large Object deadline":
       let client = await acceptAndReady(ms)
       try:
         for i in 0 .. 10:
-          await drainUntilSync(client)
+          await drainOneExtended(client)
           await sleepAsync(milliseconds(30))
           let value = if i < 10: "\\x41" else: "" # then an empty bytea: EOF
           await sendBytes(client, buildLoReadReply(buildDataRowText([value])))

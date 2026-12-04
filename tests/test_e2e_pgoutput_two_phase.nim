@@ -3,35 +3,17 @@
 ## 16+). The slots are made two-phase by START's ``two_phase 'on'``, so
 ## transactions prepared before that START are sent only at COMMIT PREPARED.
 
-import std/[unittest, strutils]
+import std/unittest
 
 import ../async_postgres/[async_backend, pg_replication, pg_connection, pg_types]
 import ../async_postgres/pg_connection/simple_query
 
 import e2e_common
-
-proc exec(conn: PgConnection, sql: string) {.async.} =
-  discard await conn.simpleQuery(sql, seconds(10))
+import e2e_pgoutput_common
 
 proc queryStr(conn: PgConnection, sql: string): Future[string] {.async.} =
   let res = await conn.simpleQuery(sql, seconds(10))
   return res[0].rows[0].getStr(0)
-
-proc setupTable(writer: PgConnection, name: string) {.async.} =
-  await writer.exec("DROP PUBLICATION IF EXISTS " & name & "_pub")
-  await writer.exec("DROP TABLE IF EXISTS " & name)
-  await writer.exec("CREATE TABLE " & name & " (id int PRIMARY KEY)")
-  await writer.exec("CREATE PUBLICATION " & name & "_pub FOR TABLE " & name)
-
-proc dropTable(writer: PgConnection, name: string) {.async.} =
-  await writer.exec("DROP PUBLICATION " & name & "_pub")
-  await writer.exec("DROP TABLE " & name)
-
-proc dropSlotIfExists(writer: PgConnection, slot: string) {.async.} =
-  await writer.exec(
-    "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots " &
-      "WHERE slot_name = '" & slot & "'"
-  )
 
 proc rollbackPreparedIfExists(writer: PgConnection, gids: seq[string]) {.async.} =
   for gid in gids:
@@ -80,9 +62,6 @@ proc gidOf(m: PgOutputMessage): string =
   of pomkCommitPrepared: m.commitPrepared.gid
   of pomkRollbackPrepared: m.rollbackPrepared.gid
   else: ""
-
-proc insertedId(m: PgOutputMessage): int =
-  parseInt(m.insert.newTuple[0].toString())
 
 proc streamUntilInsert(
     repl: PgConnection,

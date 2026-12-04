@@ -8,17 +8,13 @@ import ../async_postgres/pg_connection
 import ../async_postgres/pg_connection/conf_files {.all.}
 from ../async_postgres/pg_connection/lifecycle {.all.} import passFileHost
 
+import ./dsn_fixtures
 import ./mock_pg_server
 
 proc find(content: string, host = "h", port = "5432", db = "db", user = "u"): string =
   ## The password `content` gives the keys, or "<none>".
   let got = findPassword(content, host, port, db, user)
   if got.found: got.password else: "<none>"
-
-proc dsnQuote(s: string): string =
-  ## `s` as a quoted DSN value: a Windows path's backslashes would otherwise
-  ## be read as escapes.
-  "'" & s.replace("\\", "\\\\").replace("'", "\\'") & "'"
 
 proc writePassFile(path, content: string) =
   writeFile(path, content)
@@ -141,12 +137,6 @@ suite "password file key":
     let cfg = initConnConfig(passFile = "/x")
     check cfg.passFile == "/x"
     check passFileHost(cfg, cfg.getHosts()[0]) == "127.0.0.1"
-
-proc closedPort(): Future[int] {.async.} =
-  ## A port nothing listens on: a dial to it is refused at once.
-  let ms = startMockServer()
-  result = ms.port
-  await closeServer(ms)
 
 proc sentPassword(cfg: ConnConfig, ms: MockServer): Future[string] {.async.} =
   ## The password `connect(cfg)` answers `ms`'s cleartext request with.

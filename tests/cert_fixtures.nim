@@ -7,13 +7,11 @@ const RequiredCertFiles = [
   "ca.trusted.crt", "wrong_ca.rsa.key", "ec.key",
 ]
 
-proc certDir(): string =
-  currentSourcePath().parentDir / "certs"
+const CertDir* = currentSourcePath().parentDir / "certs"
 
 proc certsPresent(): bool =
-  let dir = certDir()
   for name in RequiredCertFiles:
-    if not fileExists(dir / name):
+    if not fileExists(CertDir / name):
       return false
   true
 
@@ -34,3 +32,9 @@ proc ensureTestCerts*(): bool =
         "); install openssl and run `bash tests/gen_certs.sh`",
     )
   true
+
+proc readCert*(name: string): string =
+  ## `name` under `CertDir`, generated first if missing.
+  doAssert ensureTestCerts(),
+    "test certificates missing; install openssl and run `bash tests/gen_certs.sh`"
+  readFile(CertDir / name)

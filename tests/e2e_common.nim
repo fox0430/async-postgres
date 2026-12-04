@@ -1,8 +1,6 @@
 ## Shared constants and helpers for E2E tests that require a live
 ## PostgreSQL at 127.0.0.1:15432 (docker-compose.yml).
 
-import std/os
-
 import cert_fixtures
 import ../async_postgres/pg_connection
 
@@ -34,13 +32,7 @@ proc sslConfig*(mode: SslMode = sslRequire): ConnConfig =
   )
 
 proc loadCaCert*(): string =
-  doAssert ensureTestCerts(),
-    "test certificates missing; install openssl and run `bash tests/gen_certs.sh`"
-  let certsDir = currentSourcePath().parentDir / "certs"
-  readFile(certsDir / "ca.crt")
+  readCert("ca.crt")
 
 proc loadWrongCaCert*(): string =
-  doAssert ensureTestCerts(),
-    "test certificates missing; install openssl and run `bash tests/gen_certs.sh`"
-  let certsDir = currentSourcePath().parentDir / "certs"
-  readFile(certsDir / "wrong_ca.crt")
+  readCert("wrong_ca.crt")

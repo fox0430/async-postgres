@@ -7,11 +7,6 @@ import ../async_postgres/pg_auth {.all.}
 import ../async_postgres/pg_errors
 import ../async_postgres/pg_der
 
-proc toBytes(s: string): seq[byte] =
-  result = newSeq[byte](s.len)
-  for i in 0 ..< s.len:
-    result[i] = byte(s[i])
-
 proc toString(data: seq[byte]): string =
   result = newString(data.len)
   for i in 0 ..< data.len:

@@ -22,11 +22,6 @@ else:
 
 import mock_pg_server
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1", port: port, user: "test", database: "test", sslMode: sslDisable
-  )
-
 proc errName(err: ref Exception): string =
   if err == nil:
     "no error"

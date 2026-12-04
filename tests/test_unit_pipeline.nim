@@ -9,11 +9,6 @@ import ../async_postgres/[async_backend, pg_client, pg_connection]
 
 import mock_pg_server
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1", port: port, user: "test", database: "test", sslMode: sslDisable
-  )
-
 proc drainOnePipeline(client: MockClient, ops: int) {.async.} =
   # A 2-op pipeline sends Parse/Bind/Execute per op plus one Sync.
   # Drain through the single trailing Sync.

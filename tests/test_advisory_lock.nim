@@ -3,26 +3,11 @@ import std/[unittest, importutils, deques, strutils]
 import ../async_postgres/pg_pool {.all.}
 import ../async_postgres/[async_backend, pg_connection, pg_client, pg_advisory_lock]
 
+import e2e_common
+
 privateAccess(PgPool)
 privateAccess(PgConnection)
 privateAccess(PooledConn)
-
-const
-  PgHost = "127.0.0.1"
-  PgPort = 15432
-  PgUser = "test"
-  PgPassword = "test"
-  PgDatabase = "test"
-
-proc plainConfig(): ConnConfig =
-  ConnConfig(
-    host: PgHost,
-    port: PgPort,
-    user: PgUser,
-    password: PgPassword,
-    database: PgDatabase,
-    sslMode: sslDisable,
-  )
 
 suite "Advisory Lock: session-level exclusive (int64)":
   test "lock and unlock":

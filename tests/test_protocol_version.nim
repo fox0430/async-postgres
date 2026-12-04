@@ -14,17 +14,10 @@ const
   V32 = 196610'i32
   Grease = (3'i32 shl 16) or 9999'i32 # 3.9999
 
-proc mockConfig(port: int, maxV = pv30, minV = pv30): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1",
-    port: port,
-    user: "test",
-    database: "test",
-    password: "pencil",
-    sslMode: sslDisable,
-    minProtocolVersion: minV,
-    maxProtocolVersion: maxV,
-  )
+proc versionConfig(port: int, maxV = pv30, minV = pv30): ConnConfig =
+  result = mockConfig(port, password = "pencil")
+  result.minProtocolVersion = minV
+  result.maxProtocolVersion = maxV
 
 proc longKey(n: int): seq[byte] =
   result = newSeq[byte](n)
@@ -86,7 +79,7 @@ proc attempt(
     reply: seq[byte], maxV = pv30, minV = pv30, hangUp = false
 ): Future[Attempt] {.async.} =
   let ms = startMockServer()
-  return await attempt(mockConfig(ms.port, maxV, minV), ms, reply, hangUp)
+  return await attempt(versionConfig(ms.port, maxV, minV), ms, reply, hangUp)
 
 proc finish(a: Attempt) {.async.} =
   if a.conn != nil:
@@ -274,7 +267,7 @@ suite "protocol version: multi-host":
   ): Future[(int32, int32, PgConnection, ref CatchableError)] {.async.} =
     let ms1 = startMockServer()
     let ms2 = startMockServer()
-    var cfg = mockConfig(ms1.port, maxV, minV)
+    var cfg = versionConfig(ms1.port, maxV, minV)
     cfg.hosts = @[
       HostEntry(host: "127.0.0.1", port: ms1.port),
       HostEntry(host: "127.0.0.1", port: ms2.port),
