@@ -392,28 +392,6 @@ suite "parseDsn":
     expect PgConfigError:
       discard initConnConfig(passFile = "/tmp/x\0.pgpass")
 
-  test "sslmode defaults to prefer when unspecified (libpq parity)":
-    check parseDsn("postgresql://host/db").sslMode == sslPrefer
-
-  test "query param sslmode":
-    for mode in ["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]:
-      let cfg = parseDsn("postgresql://host/db?sslmode=" & mode)
-      case mode
-      of "disable":
-        check cfg.sslMode == sslDisable
-      of "allow":
-        check cfg.sslMode == sslAllow
-      of "prefer":
-        check cfg.sslMode == sslPrefer
-      of "require":
-        check cfg.sslMode == sslRequire
-      of "verify-ca":
-        check cfg.sslMode == sslVerifyCa
-      of "verify-full":
-        check cfg.sslMode == sslVerifyFull
-      else:
-        discard
-
   test "requiressl is read as sslmode, as libpq does":
     # Deprecated alias: a value starting with "1" means require, else prefer.
     for (dsn, mode) in [
@@ -436,18 +414,6 @@ suite "parseDsn":
   test "query param application_name":
     let cfg = parseDsn("postgresql://host/db?application_name=myapp")
     check cfg.applicationName == "myapp"
-
-  test "query param connect_timeout":
-    let cfg = parseDsn("postgresql://host/db?connect_timeout=30")
-    check cfg.connectTimeout == seconds(30)
-
-  test "query param connect_timeout zero means no timeout":
-    let cfg = parseDsn("postgresql://host/db?connect_timeout=0")
-    check cfg.connectTimeout == ZeroDuration
-
-  test "query param connect_timeout negative means no timeout":
-    let cfg = parseDsn("postgresql://host/db?connect_timeout=-1")
-    check cfg.connectTimeout == ZeroDuration
 
   test "unknown query params go to extraParams":
     let cfg = parseDsn(
@@ -593,10 +559,6 @@ suite "parseDsn":
     expect PgError:
       discard parseDsn("postgresql://host:notaport/db")
 
-  test "error: invalid sslmode":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?sslmode=bogus")
-
   test "error: query item without '=' is rejected, not silently ignored":
     # `?sslmode` must not fall back to the default unnoticed.
     expect PgError:
@@ -622,101 +584,9 @@ suite "parseDsn":
     let cfg = parseDsn("postgresql://host/db?sslmode=require&")
     check cfg.sslMode == sslRequire
 
-  test "query param channel_binding":
-    for mode in ["disable", "prefer", "require"]:
-      let cfg = parseDsn("postgresql://host/db?channel_binding=" & mode)
-      case mode
-      of "disable":
-        check cfg.channelBinding == cbDisable
-      of "prefer":
-        check cfg.channelBinding == cbPrefer
-      of "require":
-        check cfg.channelBinding == cbRequire
-      else:
-        discard
-
-  test "channel_binding default is prefer":
-    let cfg = parseDsn("postgresql://host/db")
-    check cfg.channelBinding == cbPrefer
-
-  test "ConnConfig zero init has cbPrefer":
-    let cfg = ConnConfig()
-    check cfg.channelBinding == cbPrefer
-
-  test "error: invalid channel_binding":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?channel_binding=bogus")
-
-  test "query param sslnegotiation":
-    check parseDsn("postgresql://host/db?sslnegotiation=postgres").sslNegotiation ==
-      sslnPostgres
-    check parseDsn("postgresql://host/db?sslnegotiation=direct").sslNegotiation ==
-      sslnDirect
-
-  test "sslnegotiation default is postgres":
-    check parseDsn("postgresql://host/db").sslNegotiation == sslnPostgres
-
-  test "ConnConfig zero init has sslnPostgres":
-    check ConnConfig().sslNegotiation == sslnPostgres
-
-  test "error: invalid sslnegotiation":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?sslnegotiation=bogus")
-
-  test "require_auth default is empty set":
-    let cfg = parseDsn("postgresql://host/db")
-    check cfg.requireAuth == {}
-
-  test "ConnConfig zero init has empty requireAuth":
-    let cfg = ConnConfig()
-    check cfg.requireAuth == {}
-
-  test "query param require_auth single value":
-    let cases = {
-      "none": amNone,
-      "password": amPassword,
-      "md5": amMd5,
-      "scram-sha-256": amScramSha256,
-      "scram-sha-256-plus": amScramSha256Plus,
-    }
-    for (name, expected) in cases:
-      let cfg = parseDsn("postgresql://host/db?require_auth=" & name)
-      check cfg.requireAuth == {expected}
-
-  test "query param require_auth comma list":
-    let cfg =
-      parseDsn("postgresql://host/db?require_auth=scram-sha-256,scram-sha-256-plus")
-    check cfg.requireAuth == {amScramSha256, amScramSha256Plus}
-
   test "query param require_auth tolerates whitespace":
     let cfg = parseDsn("postgresql://host/db?require_auth=scram-sha-256,%20md5")
     check cfg.requireAuth == {amScramSha256, amMd5}
-
-  test "keyword=value form require_auth":
-    let cfg = parseDsn("host=127.0.0.1 require_auth=md5,password")
-    check cfg.requireAuth == {amMd5, amPassword}
-
-  test "error: unknown require_auth method":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?require_auth=sha1")
-
-  test "error: empty entry in require_auth list":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?require_auth=md5,,password")
-
-  test "error: invalid connect_timeout":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?connect_timeout=abc")
-
-  test "error: connect_timeout overflowing the nanosecond Duration":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?connect_timeout=9223372037")
-
-  test "connect_timeout at the largest C int, as libpq bounds it":
-    let cfg = parseDsn("postgresql://host/db?connect_timeout=2147483647")
-    check cfg.connectTimeout == seconds(2147483647)
-    expect PgConfigError:
-      discard parseDsn("postgresql://host/db?connect_timeout=2147483648")
 
   test "integer keywords take surrounding spaces and a sign, as libpq does":
     let cfg = parseDsn(
@@ -757,30 +627,6 @@ suite "parseDsn":
     expect PgError:
       discard parseDsn("postgresql://host:-1/db")
 
-  test "keepalive default enabled via parseDsn":
-    let cfg = parseDsn("postgresql://host/db")
-    check cfg.keepAlive == true
-
-  test "keepalives=0 disables keepalive":
-    let cfg = parseDsn("postgresql://host/db?keepalives=0")
-    check cfg.keepAlive == false
-
-  test "keepalives=1 enables keepalive":
-    let cfg = parseDsn("postgresql://host/db?keepalives=1")
-    check cfg.keepAlive == true
-
-  test "keepalive timing parameters":
-    let cfg = parseDsn(
-      "postgresql://host/db?keepalives_idle=60&keepalives_interval=10&keepalives_count=5"
-    )
-    check cfg.keepAliveIdle == 60
-    check cfg.keepAliveInterval == 10
-    check cfg.keepAliveCount == 5
-
-  test "keepalives not in DSN leaves keepAlive false":
-    var cfg = ConnConfig()
-    check cfg.keepAlive == false
-
   test "keepalives with other params":
     let cfg = parseDsn(
       "postgresql://host/db?keepalives=1&keepalives_idle=30&application_name=test"
@@ -788,17 +634,6 @@ suite "parseDsn":
     check cfg.keepAlive == true
     check cfg.keepAliveIdle == 30
     check cfg.applicationName == "test"
-
-  test "keepalive defaults are zero":
-    let cfg = parseDsn("postgresql://host/db")
-    check cfg.keepAliveIdle == 0
-    check cfg.keepAliveInterval == 0
-    check cfg.keepAliveCount == 0
-
-  test "keepalives nonzero values are truthy (libpq compat)":
-    check parseDsn("postgresql://host/db?keepalives=2").keepAlive == true
-    check parseDsn("postgresql://host/db?keepalives=-1").keepAlive == true
-    check parseDsn("postgresql://host/db?keepalives=999").keepAlive == true
 
   test "keepalives=0 with timing params still disables":
     let cfg = parseDsn(
@@ -814,46 +649,6 @@ suite "parseDsn":
     check cfg.keepAliveIdle == 120
     check cfg.keepAliveInterval == 0
     check cfg.keepAliveCount == 0
-
-  test "error: invalid keepalives value":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?keepalives=abc")
-
-  test "error: invalid keepalives_idle value":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?keepalives_idle=abc")
-
-  test "error: invalid keepalives_interval value":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?keepalives_interval=abc")
-
-  test "error: invalid keepalives_count value":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?keepalives_count=abc")
-
-  test "error: negative keepalives_idle":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?keepalives_idle=-1")
-
-  test "error: negative keepalives_interval":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?keepalives_interval=-1")
-
-  test "error: negative keepalives_count":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?keepalives_count=-1")
-
-  test "error: keepalives_idle exceeding the setsockopt cint range":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?keepalives_idle=2147483648")
-
-  test "error: keepalives_interval exceeding the setsockopt cint range":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?keepalives_interval=2147483648")
-
-  test "error: keepalives_count exceeding the setsockopt cint range":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?keepalives_count=2147483648")
 
   test "keepalive timings at the largest accepted value":
     when defined(linux):
@@ -881,58 +676,9 @@ suite "parseDsn":
       expect PgConfigError:
         discard parseDsn("postgresql://host/db?keepalives_count=128")
 
-  test "max_message_size from URI DSN":
-    let cfg = parseDsn("postgresql://host/db?max_message_size=1048576")
-    check cfg.maxMessageSize == 1048576
-
-  test "max_message_size from keyword DSN":
-    let cfg = parseDsn("host=h dbname=d max_message_size=2097152")
-    check cfg.maxMessageSize == 2097152
-
-  test "max_message_size default is zero (use library default)":
-    let cfg = parseDsn("postgresql://host/db")
-    check cfg.maxMessageSize == 0
-
-  test "error: invalid max_message_size value":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?max_message_size=abc")
-
-  test "error: negative max_message_size":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?max_message_size=-1")
-
-  test "max_scram_iterations from URI DSN":
-    let cfg = parseDsn("postgresql://host/db?max_scram_iterations=1000000")
-    check cfg.maxScramIterations == 1000000
-
-  test "max_scram_iterations from keyword DSN":
-    let cfg = parseDsn("host=h dbname=d max_scram_iterations=2000000")
-    check cfg.maxScramIterations == 2000000
-
-  test "max_scram_iterations default is zero (use library default)":
-    let cfg = parseDsn("postgresql://host/db")
-    check cfg.maxScramIterations == 0
-
-  test "error: invalid max_scram_iterations value":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?max_scram_iterations=abc")
-
-  test "error: negative max_scram_iterations":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?max_scram_iterations=-1")
-
   test "error: sslrootcert file not found":
     expect PgError:
       discard parseDsn("postgresql://host/db?sslrootcert=/nonexistent/file.pem")
-
-  test "sslsni defaults to true (libpq parity)":
-    check parseDsn("postgresql://host/db").sslSni == true
-
-  test "sslsni=0 disables SNI":
-    check parseDsn("postgresql://host/db?sslsni=0").sslSni == false
-
-  test "sslsni=1 enables SNI":
-    check parseDsn("postgresql://host/db?sslsni=1").sslSni == true
 
   test "sslsni is on only for a leading '1', as libpq reads it":
     for (val, on) in [
@@ -944,10 +690,6 @@ suite "parseDsn":
       ("%201", false),
     ]:
       check parseDsn("postgresql://host/db?sslsni=" & val).sslSni == on
-
-  test "error: invalid sslsni":
-    expect PgError:
-      discard parseDsn("postgresql://host/db?sslsni=bogus")
 
   test "error: sslcert file not found":
     expect PgError:
@@ -1753,39 +1495,6 @@ suite "parseDsn keyword=value":
     expect PgError:
       discard parseDsn("host=h1,h2 port=5433,bogus")
 
-  test "sslmode defaults to prefer when unspecified (libpq parity)":
-    let cfg = parseDsn("host=h dbname=d")
-    check cfg.sslMode == sslPrefer
-
-  test "sslmode parameter":
-    let cfg = parseDsn("host=h dbname=d sslmode=require")
-    check cfg.sslMode == sslRequire
-
-  test "connect_timeout parameter":
-    let cfg = parseDsn("host=h connect_timeout=30")
-    check cfg.connectTimeout == seconds(30)
-
-  test "connect_timeout zero means no timeout":
-    let cfg = parseDsn("host=h connect_timeout=0")
-    check cfg.connectTimeout == ZeroDuration
-
-  test "connect_timeout negative means no timeout":
-    let cfg = parseDsn("host=h connect_timeout=-5")
-    check cfg.connectTimeout == ZeroDuration
-
-  test "keepalive parameters":
-    let cfg = parseDsn(
-      "host=h keepalives=1 keepalives_idle=60 keepalives_interval=10 keepalives_count=5"
-    )
-    check cfg.keepAlive == true
-    check cfg.keepAliveIdle == 60
-    check cfg.keepAliveInterval == 10
-    check cfg.keepAliveCount == 5
-
-  test "keepalives=0 disables keepalive":
-    let cfg = parseDsn("host=h keepalives=0")
-    check cfg.keepAlive == false
-
   test "unknown params go to extraParams":
     let cfg = parseDsn("host=h search_path=public options='-c log'")
     check cfg.extraParams.len == 2
@@ -1840,10 +1549,6 @@ suite "parseDsn keyword=value":
     except PgConfigError as e:
       check e.msg.startsWith("Port out of range")
 
-  test "error: invalid sslmode":
-    expect PgError:
-      discard parseDsn("host=h sslmode=bogus")
-
   test "initConnConfig takes and validates tcpUserTimeout":
     check initConnConfig(tcpUserTimeout = 5000).tcpUserTimeout == 5000
     expect PgConfigError:
@@ -1856,51 +1561,6 @@ suite "parseDsn keyword=value":
       expect PgConfigError:
         validateConnConfig(cfg)
 
-  test "sslsni defaults to true (libpq parity)":
-    check parseDsn("host=h dbname=d").sslSni == true
-
-  test "sslsni=0 disables SNI":
-    check parseDsn("host=h dbname=d sslsni=0").sslSni == false
-
-  test "error: invalid sslsni":
-    expect PgError:
-      discard parseDsn("host=h sslsni=bogus")
-
-  test "channel_binding parameter":
-    let cfg = parseDsn("host=h channel_binding=require")
-    check cfg.channelBinding == cbRequire
-
-  test "error: invalid channel_binding":
-    expect PgError:
-      discard parseDsn("host=h channel_binding=bogus")
-
-  test "sslnegotiation parameter":
-    check parseDsn("host=h sslnegotiation=direct").sslNegotiation == sslnDirect
-
-  test "error: invalid sslnegotiation":
-    expect PgError:
-      discard parseDsn("host=h sslnegotiation=bogus")
-
-  test "error: invalid connect_timeout":
-    expect PgError:
-      discard parseDsn("host=h connect_timeout=abc")
-
-  test "error: connect_timeout overflowing the nanosecond Duration":
-    expect PgError:
-      discard parseDsn("host=h connect_timeout=9223372036854775807")
-
-  test "error: connect_timeout exceeding int64":
-    expect PgError:
-      discard parseDsn("host=h connect_timeout=99999999999999999999")
-
-  test "error: invalid keepalives value":
-    expect PgError:
-      discard parseDsn("host=h keepalives=abc")
-
-  test "error: keepalives_idle exceeding the setsockopt cint range":
-    expect PgError:
-      discard parseDsn("host=h keepalives_idle=9223372036854775807")
-
   test "error: unterminated quoted value":
     expect PgError:
       discard parseDsn("host=h password='unterminated")
@@ -1909,11 +1569,97 @@ suite "parseDsn keyword=value":
     expect PgError:
       discard parseDsn("=value")
 
-  test "URI strings still work":
-    let cfg = parseDsn("postgresql://myuser:mypass@dbhost:5433/mydb")
-    check cfg.user == "myuser"
-    check cfg.host == "dbhost"
-    check cfg.port == 5433
+proc dsnForms(param: string): array[2, string] =
+  ## `param`, one `key=value` with nothing to quote or percent-encode, as a URI
+  ## query parameter and as a keyword=value pair.
+  ["postgresql://host/db?" & param, "host=host dbname=db " & param]
+
+suite "parseDsn parameter values in both syntaxes":
+  # Both syntaxes hand each value to `applyParam`. Spellings only one syntax
+  # has (percent-encoding, quoting, an authority port) stay in its own suite.
+  test "unset parameters take the libpq defaults":
+    for dsn in ["postgresql://host/db", "host=host dbname=db"]:
+      checkpoint dsn
+      let cfg = parseDsn(dsn, environment = false)
+      check cfg.sslMode == sslPrefer
+      check cfg.sslSni
+      check cfg.channelBinding == cbPrefer
+      check cfg.sslNegotiation == sslnPostgres
+      check cfg.requireAuth == {}
+      check cfg.keepAlive
+      check cfg.keepAliveIdle == 0
+      check cfg.keepAliveInterval == 0
+      check cfg.keepAliveCount == 0
+      check cfg.maxMessageSize == 0
+      check cfg.maxScramIterations == 0
+
+  test "each value reaches its setting":
+    template accepts(param: string, field, expected: untyped) =
+      for dsn in dsnForms(param):
+        checkpoint dsn
+        check parseDsn(dsn, environment = false).field == expected
+
+    for (val, mode) in [
+      ("disable", sslDisable),
+      ("allow", sslAllow),
+      ("prefer", sslPrefer),
+      ("require", sslRequire),
+      ("verify-ca", sslVerifyCa),
+      ("verify-full", sslVerifyFull),
+    ]:
+      accepts("sslmode=" & val, sslMode, mode)
+    accepts("sslsni=0", sslSni, false)
+    accepts("sslsni=1", sslSni, true)
+    for (val, cb) in [
+      ("disable", cbDisable), ("prefer", cbPrefer), ("require", cbRequire)
+    ]:
+      accepts("channel_binding=" & val, channelBinding, cb)
+    accepts("sslnegotiation=postgres", sslNegotiation, sslnPostgres)
+    accepts("sslnegotiation=direct", sslNegotiation, sslnDirect)
+    for (val, auth) in [
+      ("none", amNone),
+      ("password", amPassword),
+      ("md5", amMd5),
+      ("scram-sha-256", amScramSha256),
+      ("scram-sha-256-plus", amScramSha256Plus),
+    ]:
+      accepts("require_auth=" & val, requireAuth, {auth})
+    accepts(
+      "require_auth=scram-sha-256,scram-sha-256-plus",
+      requireAuth,
+      {amScramSha256, amScramSha256Plus},
+    )
+    accepts("connect_timeout=30", connectTimeout, seconds(30))
+    # libpq waits indefinitely for zero or less, and bounds it to a C int.
+    accepts("connect_timeout=0", connectTimeout, ZeroDuration)
+    accepts("connect_timeout=-5", connectTimeout, ZeroDuration)
+    accepts("connect_timeout=2147483647", connectTimeout, seconds(2147483647))
+    accepts("keepalives=0", keepAlive, false)
+    # Any nonzero value turns keepalives on, as in libpq.
+    for val in ["1", "2", "-1", "999"]:
+      accepts("keepalives=" & val, keepAlive, true)
+    accepts("keepalives_idle=60", keepAliveIdle, 60)
+    accepts("keepalives_interval=10", keepAliveInterval, 10)
+    accepts("keepalives_count=5", keepAliveCount, 5)
+    accepts("max_message_size=1048576", maxMessageSize, 1048576)
+    accepts("max_scram_iterations=1000000", maxScramIterations, 1000000)
+
+  test "malformed and out-of-range values are config faults":
+    for param in [
+      "sslmode=bogus", "sslsni=bogus", "channel_binding=bogus", "sslnegotiation=bogus",
+      "require_auth=sha1", "require_auth=md5,,password", "connect_timeout=abc",
+      "connect_timeout=2147483648", "connect_timeout=99999999999999999999",
+      "keepalives=abc", "keepalives_idle=abc", "keepalives_interval=abc",
+      "keepalives_count=abc", "keepalives_idle=-1", "keepalives_interval=-1",
+      "keepalives_count=-1", "keepalives_idle=2147483648",
+      "keepalives_interval=2147483648", "keepalives_count=2147483648",
+      "max_message_size=abc", "max_message_size=-1", "max_scram_iterations=abc",
+      "max_scram_iterations=-1",
+    ]:
+      for dsn in dsnForms(param):
+        checkpoint dsn
+        expect PgConfigError:
+          discard parseDsn(dsn, environment = false)
 
 suite "Unix socket":
   test "isUnixSocket":

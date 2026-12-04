@@ -847,19 +847,6 @@ suite "Advisory Lock: counter accounting":
 
     waitFor t()
 
-  test "advisoryUnlockAll zeroes the counter":
-    proc t() {.async.} =
-      let conn = await connect(plainConfig())
-      defer:
-        await conn.close()
-      await conn.advisoryLock(70005'i64)
-      await conn.advisoryLockShared(70006'i64)
-      doAssert conn.heldSessionLocks == 2
-      await conn.advisoryUnlockAll()
-      doAssert conn.heldSessionLocks == 0
-
-    waitFor t()
-
   test "two-key int32 variants track the counter":
     proc t() {.async.} =
       let conn = await connect(plainConfig())
@@ -949,6 +936,7 @@ suite "Advisory Lock: pool integration":
       let conn = await pool.acquire()
       await conn.advisoryLock(71003'i64)
       await conn.advisoryLockShared(71004'i64)
+      doAssert conn.heldSessionLocks == 2
       await conn.advisoryUnlockAll()
       doAssert conn.heldSessionLocks == 0
       let closeBefore = pool.metrics.closeCount

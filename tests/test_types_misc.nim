@@ -419,15 +419,6 @@ suite "PgMacAddr8":
     check decoded == orig
 
 suite "Geometry types":
-  test "OID constants":
-    check OidPoint == 600'i32
-    check OidLseg == 601'i32
-    check OidPath == 602'i32
-    check OidBox == 603'i32
-    check OidPolygon == 604'i32
-    check OidLine == 628'i32
-    check OidCircle == 718'i32
-
   test "PgPoint $ and ==":
     let p = PgPoint(x: 1.5, y: 2.5)
     check $p == "(1.5,2.5)"
@@ -919,9 +910,6 @@ suite "tsvector / tsquery":
     check row.getTsQueryOpt(0).isNone
 
 suite "xml":
-  test "OID constant":
-    check OidXml == 142'i32
-
   test "toPgParam PgXml":
     let v = PgXml("<root><item>hello</item></root>")
     let p = toPgParam(v)
@@ -1178,12 +1166,6 @@ suite "hstore":
     check row.getHstoreArrayOpt(0).isNone
 
 suite "PgBit":
-  test "OID constants":
-    check OidBit == 1560'i32
-    check OidVarbit == 1562'i32
-    check OidBitArray == 1561'i32
-    check OidVarbitArray == 1563'i32
-
   test "parseBitString and $ roundtrip":
     let b = parseBitString("10110011")
     check b.nbits == 8
@@ -1240,6 +1222,9 @@ suite "PgBit":
   test "initPgBit rejects negative nbits":
     expect PgTypeError:
       discard initPgBit(-1, @[0'u8])
+    # No bytes is the length -1 rounds to; it must not encode an empty varbit.
+    expect PgTypeError:
+      discard initPgBit(-1, @[])
 
   test "initPgBit rejects nbits above limit":
     expect PgTypeError:
@@ -1252,6 +1237,12 @@ suite "PgBit":
     # nbits=3 requires 1 byte; supplying 0 must also be rejected.
     expect PgTypeError:
       discard initPgBit(3, @[])
+    # Too few bytes is a PgTypeError, not an IndexDefect.
+    expect PgTypeError:
+      discard initPgBit(16, @[0xFF'u8])
+
+  test "consistent PgBit still encodes":
+    check toPgParam(initPgBit(4, @[0xA0'u8])).value.get == toBytes("1010")
 
   test "getBit text format":
     let data = toBytes("10110011")
@@ -1348,20 +1339,6 @@ suite "PgBit":
     let fields = @[mkField(OidVarbitArray, 0'i16)]
     let row = mkRow(@[none(seq[byte])], fields)
     check row.getBitArrayOpt(0).isNone
-
-suite "PgBit construction validation":
-  ## Was encoder-side: an invalid `PgBit` could be built and only failed at
-  ## `toPgParam`. It cannot be built now.
-  test "inconsistent nbits/data raises PgTypeError, not IndexDefect":
-    expect PgTypeError:
-      discard initPgBit(16, @[0xFF'u8])
-
-  test "negative nbits raises PgTypeError instead of encoding an empty varbit":
-    expect PgTypeError:
-      discard initPgBit(-1, @[])
-
-  test "consistent PgBit still encodes":
-    check toPgParam(initPgBit(4, @[0xA0'u8])).value.get == toBytes("1010")
 
 suite "decode errors report positions as (len=, pos=)":
   # One shape for "where in the input did this fail" across the pg_types

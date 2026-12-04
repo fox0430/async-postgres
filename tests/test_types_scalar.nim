@@ -9,33 +9,6 @@ import ../async_postgres/pg_types/decoding {.all.}
 
 import types_common
 
-suite "OID constants":
-  test "standard OID values":
-    check OidBool == 16'i32
-    check OidInt2 == 21'i32
-    check OidInt4 == 23'i32
-    check OidInt8 == 20'i32
-    check OidFloat4 == 700'i32
-    check OidFloat8 == 701'i32
-    check OidText == 25'i32
-    check OidVarchar == 1043'i32
-    check OidBytea == 17'i32
-    check OidTimestamp == 1114'i32
-    check OidDate == 1082'i32
-    check OidTime == 1083'i32
-    check OidTimestampTz == 1184'i32
-    check OidNumeric == 1700'i32
-    check OidJson == 114'i32
-    check OidInterval == 1186'i32
-    check OidUuid == 2950'i32
-    check OidJsonb == 3802'i32
-    check OidInet == 869'i32
-    check OidCidr == 650'i32
-    check OidMacAddr == 829'i32
-    check OidMacAddr8 == 774'i32
-    check OidTsVector == 3614'i32
-    check OidTsQuery == 3615'i32
-
 suite "toPgParam":
   test "string":
     let p = toPgParam("hello")

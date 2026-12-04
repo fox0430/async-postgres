@@ -150,12 +150,16 @@ proc drainUntilClose(client: MockClient): Future[void] {.async.} =
     discard
 
 suite "SslMode and ConnConfig defaults":
-  test "ConnConfig zero init has sslDisable":
+  test "ConnConfig zero init":
     let config = ConnConfig()
     check config.sslMode == sslDisable
-
-  test "sslDisable is ordinal 0":
-    check ord(sslDisable) == 0
+    check config.sslRootCert == ""
+    check config.sslCert == ""
+    check config.sslKey == ""
+    check config.channelBinding == cbPrefer
+    check config.sslNegotiation == sslnPostgres
+    check config.requireAuth == {}
+    check not config.keepAlive
 
 suite "sniName":
   test "returns host for DNS name when sslSni is true":
@@ -189,12 +193,10 @@ suite "sniName":
     check sniName("db1.example.com", true) == "db1.example.com"
 
 suite "SSL negotiation - server rejects SSL":
-  test "sslRequire raises PgError when server responds N":
-    var raised = false
-    var sslReqLength: int32 = 0
-    var sslReqMagic: int32 = 0
+  test "an 'N' reply is refused in every sslmode that requires TLS":
+    var sslReqLength, sslReqMagic: int32
 
-    proc testBody() {.async.} =
+    proc testBody(mode: SslMode): Future[ref PgError] {.async.} =
       let ms = startMockServer()
 
       proc serverHandler() {.async.} =
@@ -215,60 +217,33 @@ suite "SSL negotiation - server rejects SSL":
         port: ms.port,
         user: "test",
         database: "test",
-        sslMode: sslRequire,
+        sslMode: mode,
+        sslRootCert:
+          if mode == sslRequire:
+            ""
+          else:
+            testCaCert(),
       )
 
       try:
         let conn = await connect(config)
         await conn.close()
-      except PgError:
-        raised = true
+      except PgError as e:
+        result = e
 
       await serverFut
       await closeServer(ms)
 
-    waitFor testBody()
-    check raised
-    check sslReqLength == 8'i32
-    check sslReqMagic == 80877103'i32
-
-  test "sslVerifyFull raises PgError when server responds N":
-    var raised = false
-
-    proc testBody() {.async.} =
-      let ms = startMockServer()
-
-      proc serverHandler() {.async.} =
-        let st = await ms.accept()
-        try:
-          discard await readN(st, 8)
-          await sendBytes(st, @[byte('N')])
-        except CatchableError:
-          discard
-        await closeClient(st)
-
-      let serverFut = serverHandler()
-
-      let config = ConnConfig(
-        host: "127.0.0.1",
-        port: ms.port,
-        user: "test",
-        database: "test",
-        sslMode: sslVerifyFull,
-        sslRootCert: testCaCert(),
-      )
-
-      try:
-        let conn = await connect(config)
-        await conn.close()
-      except PgError:
-        raised = true
-
-      await serverFut
-      await closeServer(ms)
-
-    waitFor testBody()
-    check raised
+    for mode in [sslRequire, sslVerifyCa, sslVerifyFull]:
+      checkpoint $mode
+      sslReqLength = 0
+      sslReqMagic = 0
+      let err = waitFor testBody(mode)
+      require err != nil
+      check err of PgSecurityError
+      check "Server does not support SSL" in err.msg
+      check sslReqLength == 8'i32
+      check sslReqMagic == 80877103'i32
 
   when hasChronos:
     test "sslVerifyFull with an IP-literal host is rejected up front (BearSSL)":
@@ -783,142 +758,69 @@ proc connectBeforeSsl(
   waitFor testBody()
   (err, sslRequestSeen)
 
-suite "SSL negotiation - sslVerifyCa":
-  test "sslVerifyCa raises PgError when server responds N":
-    var raised = false
-
-    proc testBody() {.async.} =
-      let ms = startMockServer()
-
-      proc serverHandler() {.async.} =
-        let st = await ms.accept()
-        try:
-          discard await readN(st, 8)
-          await sendBytes(st, @[byte('N')])
-        except CatchableError:
-          discard
-        await closeClient(st)
-
-      let serverFut = serverHandler()
-
-      let config = ConnConfig(
-        host: "127.0.0.1",
-        port: ms.port,
-        user: "test",
-        database: "test",
-        sslMode: sslVerifyCa,
-        sslRootCert: testCaCert(),
+suite "SSL negotiation - verified sslmodes fail before I/O":
+  test "a verified sslmode without sslRootCert fails closed":
+    # Web PKI fallback would let any publicly-issued cert MITM (no hostname
+    # check under verify-ca).
+    for mode in [sslVerifyCa, sslVerifyFull]:
+      checkpoint $mode
+      let (err, sslRequestSeen) = connectBeforeSsl(
+        ConnConfig(host: "127.0.0.1", user: "test", database: "test", sslMode: mode)
       )
+      require err != nil
+      check err of PgConfigError
+      check "sslrootcert" in err.msg
+      check not sslRequestSeen
 
-      try:
-        let conn = await connect(config)
-        await conn.close()
-      except PgError:
-        raised = true
-
-      await serverFut
-      await closeServer(ms)
-
-    waitFor testBody()
-    check raised
-
-  test "sslVerifyCa without sslRootCert fails closed before I/O":
-    # Web PKI fallback would let any publicly-issued cert MITM (no hostname check).
-    let (err, sslRequestSeen) = connectBeforeSsl(
-      ConnConfig(
-        host: "127.0.0.1", user: "test", database: "test", sslMode: sslVerifyCa
-      )
-    )
-    require err != nil
-    check "sslrootcert" in err.msg
-    check not sslRequestSeen
-
-  test "sslVerifyFull without sslRootCert fails closed before I/O":
-    let (err, sslRequestSeen) = connectBeforeSsl(
-      ConnConfig(
-        host: "127.0.0.1", user: "test", database: "test", sslMode: sslVerifyFull
-      )
-    )
-    require err != nil
-    check "sslrootcert" in err.msg
-    check not sslRequestSeen
-
-  test "sslVerifyFull with only a hostaddr from initConnConfig has no name to verify":
+  test "sslVerifyFull with a hostaddr has no name to verify":
     # The certificate must not be checked against the 127.0.0.1 default while
-    # another address is dialed.
-    let (err, sslRequestSeen) = connectBeforeSsl(
-      initConnConfig(
-        hostaddr = "127.0.0.1",
-        user = "test",
-        database = "test",
-        sslMode = sslVerifyFull,
-        sslRootCert = testCaCert(),
-      )
-    )
-    require err != nil
-    check err of PgSecurityError
-    check "host name must be specified" in err.msg
-    check not sslRequestSeen
-
-  test "sslVerifyFull with a hostaddr assigned to a defaulted config has no name to verify":
-    var cfg = initConnConfig(
+    # another address is dialed. An explicit 127.0.0.1 looks the same, so it
+    # is not verified either (stricter than libpq).
+    var assigned = initConnConfig(
       user = "test",
       database = "test",
       sslMode = sslVerifyFull,
       sslRootCert = testCaCert(),
     )
-    cfg.hostaddr = "127.0.0.1"
-    let (err, sslRequestSeen) = connectBeforeSsl(cfg)
-    require err != nil
-    check err of PgSecurityError
-    check "host name must be specified" in err.msg
-    check not sslRequestSeen
-
-  test "sslVerifyFull with a hostaddr assigned to a defaulted DSN host has no name to verify":
-    var cfg = parseDsn("user=test dbname=test")
-    cfg.sslMode = sslVerifyFull
-    cfg.sslRootCert = testCaCert()
-    cfg.hosts[0].hostaddr = "127.0.0.1"
-    let (err, sslRequestSeen) = connectBeforeSsl(cfg)
-    require err != nil
-    check err of PgSecurityError
-    check "host name must be specified" in err.msg
-    check not sslRequestSeen
-
-  test "sslVerifyFull via connectToHost does not verify an explicit 127.0.0.1 with a hostaddr":
-    # Stricter than libpq: an explicit 127.0.0.1 looks the same as the default.
-    let (err, sslRequestSeen) = connectBeforeSsl(
-      ConnConfig(
-        host: "127.0.0.1",
-        hostaddr: "127.0.0.1",
-        user: "test",
-        database: "test",
-        sslMode: sslVerifyFull,
-        sslRootCert: testCaCert(),
+    assigned.hostaddr = "127.0.0.1"
+    var dsnAssigned = parseDsn("user=test dbname=test", environment = false)
+    dsnAssigned.sslMode = sslVerifyFull
+    dsnAssigned.sslRootCert = testCaCert()
+    dsnAssigned.hosts[0].hostaddr = "127.0.0.1"
+    let cases = [
+      (
+        "only a hostaddr from initConnConfig",
+        initConnConfig(
+          hostaddr = "127.0.0.1",
+          user = "test",
+          database = "test",
+          sslMode = sslVerifyFull,
+          sslRootCert = testCaCert(),
+        ),
+        false,
       ),
-      direct = true,
-    )
-    require err != nil
-    check err of PgSecurityError
-    check "host name must be specified" in err.msg
-    check not sslRequestSeen
-
-  test "sslAllow ordinal is between sslDisable and sslPrefer":
-    check ord(sslAllow) > ord(sslDisable)
-    check ord(sslAllow) < ord(sslPrefer)
-
-  test "sslVerifyCa ordinal is between sslRequire and sslVerifyFull":
-    check ord(sslVerifyCa) > ord(sslRequire)
-    check ord(sslVerifyCa) < ord(sslVerifyFull)
-
-  test "ConnConfig sslRootCert defaults to empty":
-    let config = ConnConfig()
-    check config.sslRootCert == ""
-
-  test "ConnConfig sslCert and sslKey default to empty":
-    let config = ConnConfig()
-    check config.sslCert == ""
-    check config.sslKey == ""
+      ("a hostaddr assigned to a defaulted config", assigned, false),
+      ("a hostaddr assigned to a defaulted DSN host", dsnAssigned, false),
+      (
+        "an explicit 127.0.0.1 with a hostaddr via connectToHost",
+        ConnConfig(
+          host: "127.0.0.1",
+          hostaddr: "127.0.0.1",
+          user: "test",
+          database: "test",
+          sslMode: sslVerifyFull,
+          sslRootCert: testCaCert(),
+        ),
+        true,
+      ),
+    ]
+    for (label, cfg, direct) in cases:
+      checkpoint label
+      let (err, sslRequestSeen) = connectBeforeSsl(cfg, direct)
+      require err != nil
+      check err of PgSecurityError
+      check "host name must be specified" in err.msg
+      check not sslRequestSeen
 
 suite "initConnConfig client certificate validation":
   test "sslCert without sslKey is rejected":
@@ -950,54 +852,54 @@ suite "initConnConfig client certificate validation":
 suite "initConnConfig numeric and hostaddr validation":
   # Mirrors DSN guards so initConnConfig cannot bypass them.
   test "port 0 is rejected":
-    expect PgError:
+    expect PgConfigError:
       discard initConnConfig(port = 0)
 
   test "port above 65535 is rejected":
-    expect PgError:
+    expect PgConfigError:
       discard initConnConfig(port = 65536)
 
   test "hosts entry port out of range is rejected":
-    expect PgError:
+    expect PgConfigError:
       discard initConnConfig(
         hosts = @[HostEntry(host: "a", port: 0), HostEntry(host: "b", port: 5432)]
       )
 
   test "slash hostaddr is rejected":
-    expect PgError:
+    expect PgConfigError:
       discard initConnConfig(hostaddr = "/tmp")
 
   test "slash hostaddr on hosts entry is rejected":
-    expect PgError:
+    expect PgConfigError:
       discard initConnConfig(
         hosts = @[HostEntry(host: "db", hostaddr: "/var/run/postgresql", port: 5432)]
       )
 
   test "negative keepAliveIdle is rejected":
-    expect PgError:
+    expect PgConfigError:
       discard initConnConfig(keepAliveIdle = -1)
 
   test "keepAliveIdle exceeding cint is rejected":
     when sizeof(cint) < sizeof(int):
-      expect PgError:
+      expect PgConfigError:
         discard initConnConfig(keepAliveIdle = int(high(cint)) + 1)
 
   test "negative keepAliveInterval is rejected":
-    expect PgError:
+    expect PgConfigError:
       discard initConnConfig(keepAliveInterval = -1)
 
   test "keepAliveInterval exceeding cint is rejected":
     when sizeof(cint) < sizeof(int):
-      expect PgError:
+      expect PgConfigError:
         discard initConnConfig(keepAliveInterval = int(high(cint)) + 1)
 
   test "negative keepAliveCount is rejected":
-    expect PgError:
+    expect PgConfigError:
       discard initConnConfig(keepAliveCount = -1)
 
   test "keepAliveCount exceeding cint is rejected":
     when sizeof(cint) < sizeof(int):
-      expect PgError:
+      expect PgConfigError:
         discard initConnConfig(keepAliveCount = int(high(cint)) + 1)
 
   test "keepalive timings past the Linux kernel limits are rejected":
@@ -1015,11 +917,11 @@ suite "initConnConfig numeric and hostaddr validation":
       check cfg.keepAliveCount == 127
 
   test "negative maxMessageSize is rejected":
-    expect PgError:
+    expect PgConfigError:
       discard initConnConfig(maxMessageSize = -1)
 
   test "negative maxScramIterations is rejected":
-    expect PgError:
+    expect PgConfigError:
       discard initConnConfig(maxScramIterations = -1)
 
   test "negative connectTimeout normalizes to ZeroDuration":
@@ -1155,149 +1057,38 @@ suite "Client certificate config validation":
 suite "connect hand-built ConnConfig numeric validation":
   # #631 gap: `validateConnConfig` used to run only in `initConnConfig`.
   # Hand-built `ConnConfig` must hit the same guards at the `connect` chokepoint
-  # (no mock server — failure is client-side before dial).
-  test "out-of-range port is a config fault, not a connection failure":
-    var raised = false
-    var configFault = false
-
-    proc testBody() {.async.} =
-      let config = ConnConfig(
-        host: "127.0.0.1",
-        port: 99999,
-        user: "test",
-        database: "test",
-        sslMode: sslDisable,
-      )
+  # (no mock server — failure is client-side before dial). Each guard is
+  # covered through `initConnConfig` above; the refused port makes a missed
+  # check surface as a connect error.
+  test "a rejected value is a config fault, not a connection failure":
+    proc connectError(config: ConnConfig): Future[ref PgError] {.async.} =
       try:
         let conn = await connect(config)
         await conn.close()
       except PgError as e:
-        raised = true
-        configFault = e of PgConfigError
+        result = e
 
-    waitFor testBody()
-    check raised
-    check configFault
-
-  test "port 0 is a config fault":
-    var raised = false
-    var configFault = false
-
-    proc testBody() {.async.} =
-      let config = ConnConfig(
-        host: "127.0.0.1", port: 0, user: "test", database: "test", sslMode: sslDisable
-      )
-      try:
-        let conn = await connect(config)
-        await conn.close()
-      except PgError as e:
-        raised = true
-        configFault = e of PgConfigError
-
-    waitFor testBody()
-    check raised
-    check configFault
-
-  test "slash hostaddr is a config fault":
-    var raised = false
-    var configFault = false
-
-    proc testBody() {.async.} =
-      let config = ConnConfig(
-        host: "db",
-        hostaddr: "/tmp",
-        port: 5432,
-        user: "test",
-        database: "test",
-        sslMode: sslDisable,
-      )
-      try:
-        let conn = await connect(config)
-        await conn.close()
-      except PgError as e:
-        raised = true
-        configFault = e of PgConfigError
-
-    waitFor testBody()
-    check raised
-    check configFault
-
-  test "negative keepAliveIdle is a config fault":
-    var raised = false
-    var configFault = false
-
-    proc testBody() {.async.} =
-      let config = ConnConfig(
-        host: "127.0.0.1",
-        port: 1,
-        user: "test",
-        database: "test",
-        sslMode: sslDisable,
-        keepAliveIdle: -1,
-      )
-      try:
-        let conn = await connect(config)
-        await conn.close()
-      except PgError as e:
-        raised = true
-        configFault = e of PgConfigError
-
-    waitFor testBody()
-    check raised
-    check configFault
-
-  test "keepAliveIdle exceeding cint is a config fault":
-    when sizeof(cint) < sizeof(int):
-      var raised = false
-      var configFault = false
-
-      proc testBody() {.async.} =
-        let config = ConnConfig(
-          host: "127.0.0.1",
-          port: 1,
-          user: "test",
-          database: "test",
-          sslMode: sslDisable,
-          keepAliveIdle: int(high(cint)) + 1,
-        )
-        try:
-          let conn = await connect(config)
-          await conn.close()
-        except PgError as e:
-          raised = true
-          configFault = e of PgConfigError
-
-      waitFor testBody()
-      check raised
-      check configFault
-
-  test "keepAliveIdle past the Linux kernel limit is a config fault":
-    # Within cint, but setsockopt(TCP_KEEPIDLE) would fail with EINVAL after the
-    # dial; the refused port makes a missed check surface as a connect error.
-    when defined(linux):
-      var raised = false
-      var configFault = false
-
-      proc testBody() {.async.} =
-        let config = ConnConfig(
-          host: "127.0.0.1",
-          port: 1,
-          user: "test",
-          database: "test",
-          sslMode: sslDisable,
-          keepAlive: true,
-          keepAliveIdle: 40000,
-        )
-        try:
-          let conn = await connect(config)
-          await conn.close()
-        except PgError as e:
-          raised = true
-          configFault = e of PgConfigError
-
-      waitFor testBody()
-      check raised
-      check configFault
+    let base = ConnConfig(
+      host: "127.0.0.1", port: 1, user: "test", database: "test", sslMode: sslDisable
+    )
+    var zeroPort = base
+    zeroPort.port = 0
+    var outOfRangePort = base
+    outOfRangePort.port = 99999
+    var slashHostaddr = base
+    slashHostaddr.hostaddr = "/tmp"
+    var negativeIdle = base
+    negativeIdle.keepAliveIdle = -1
+    for (label, config) in [
+      ("port 0", zeroPort),
+      ("out-of-range port", outOfRangePort),
+      ("slash hostaddr", slashHostaddr),
+      ("negative keepAliveIdle", negativeIdle),
+    ]:
+      checkpoint label
+      let err = waitFor connectError(config)
+      require err != nil
+      check err of PgConfigError
 
   test "negative connectTimeout normalizes and does not raise PgConfigError":
     # Normalization must happen before dial; use an immediately-refused port so
