@@ -3966,8 +3966,14 @@ when hasChronos:
 
     test "replenishment does not crash when connect fails":
       proc t() {.async.} =
-        # minSize=2 but connect will fail (no real server) -- maintenance should not crash
+        # A port nobody listens on, so every refill dial is refused.
+        let ms = startMockServer()
+        let port = ms.port
+        await closeServer(ms)
         let pool = makePool(minSize = 2)
+        # Match the mock's bind address; "localhost" may resolve to ::1.
+        pool.config.connConfig.host = "127.0.0.1"
+        pool.config.connConfig.port = port
         pool.config.maxLifetime = milliseconds(10)
         pool.config.maintenanceInterval = milliseconds(20)
 
@@ -3977,11 +3983,14 @@ when hasChronos:
         pool.idle.addLast(PooledConn(conn: conn, lastUsedAt: Moment.now()))
 
         pool.maintenanceTask = maintenanceLoop(pool)
-        # Let maintenance run a couple of cycles -- should not crash
-        await sleepAsync(milliseconds(80))
+        let deadline = Moment.now() + seconds(5)
+        while pool.metrics.connectFailureCount == 0 and Moment.now() < deadline:
+          await sleepAsync(milliseconds(5))
+        doAssert pool.metrics.connectFailureCount >= 1
+        doAssert pool.idle.len == 0
+        doAssert pool.active == 0
+        doAssert not pool.maintenanceTask.finished()
 
-        # Expired conn removed; replenishment attempted but failed gracefully
-        # idle may be 0 (connect fails) -- the key assertion is no crash
         pool.closed = true
         await cancelAndWait(pool.maintenanceTask)
 

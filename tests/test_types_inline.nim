@@ -1,4 +1,4 @@
-import std/[json, unittest, options, tables, importutils]
+import std/[json, unittest, options, strutils, tables, importutils]
 
 import ../async_postgres/pg_protocol
 import ../async_postgres/pg_types {.all.}
@@ -186,6 +186,17 @@ suite "toPgParamInline":
 
   test "toPgParam string and seq[byte] share the inline length guard":
     # The guard fires before addBind's own PgTypeError, with the value's label.
+    when sizeof(int) >= 8:
+      try:
+        discard toPgParam(newStringUninit(maxInt32Len + 1))
+        fail()
+      except PgTypeError as e:
+        check e.msg.startsWith("string length ")
+      try:
+        discard toPgParam(newSeqUninit[byte](maxInt32Len + 1))
+        fail()
+      except PgTypeError as e:
+        check e.msg.startsWith("bytea length ")
     check toPgParam("a").value.get.len == 1
     check toPgParam(@[1'u8, 2]).value.get.len == 2
 

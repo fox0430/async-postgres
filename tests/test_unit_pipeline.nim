@@ -28,17 +28,19 @@ suite "pipeline: builder":
       let ms = startMockServer()
       proc serve() {.async.} =
         let client = await acceptAndReady(ms)
-        discard await drainFrontendMessage(client) # Terminate
+        # An empty pipeline sends nothing, so the next message is Terminate.
+        let (t, _) = await drainFrontendMessage(client)
+        doAssert t == 'X'
         await closeClient(client)
 
       let serverFut = serve()
       let conn = await connect(mockConfig(ms.port))
       let p = newPipeline(conn)
+      doAssert (await p.execute()).len == 0
       p.addExec("SELECT 1")
       p.addQuery("SELECT 2")
       p.reset()
-      # After reset the pipeline is empty: execute returns no results but
-      # still performs a (possibly empty) round trip.
+      doAssert (await p.execute()).len == 0
       await conn.close()
       await serverFut
       await ms.closeServer()
