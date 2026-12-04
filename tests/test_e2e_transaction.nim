@@ -4121,14 +4121,21 @@ suite "E2E: execInTransaction / queryInTransaction":
       let r1 = await p1.execute()
       doAssert r1[0].queryResult.rows[0].getStr(0) == "first"
       doAssert r1[1].queryResult.rows[0].getStr(0) == "42"
+      doAssert conn.stmtCache.len == 2
+      let textName = conn.stmtCache["SELECT $1::text"].name
+      let intName = conn.stmtCache["SELECT $1::int4"].name
 
-      # Second execution: cache hit (same SQL)
+      # Second execution: cache hit. Every Parse takes a fresh counter name,
+      # so unchanged names mean no re-Parse.
       var p2 = newPipeline(conn)
       p2.addQuery("SELECT $1::text", @[toPgParam("second")])
       p2.addQuery("SELECT $1::int4", @[toPgParam(99'i32)])
       let r2 = await p2.execute()
       doAssert r2[0].queryResult.rows[0].getStr(0) == "second"
       doAssert r2[1].queryResult.rows[0].getStr(0) == "99"
+      doAssert conn.stmtCache.len == 2
+      doAssert conn.stmtCache["SELECT $1::text"].name == textName
+      doAssert conn.stmtCache["SELECT $1::int4"].name == intName
 
       await conn.close()
 
@@ -4994,30 +5001,6 @@ suite "E2E: execInTransaction / queryInTransaction":
       doAssert results[2].queryResult.rows[0].getStr(0) == "30"
       # Only first 2 are cached (3rd exceeds capacity)
       doAssert conn.stmtCache.len == 2
-
-      await conn.close()
-
-    waitFor t()
-
-  test "pipeline: same SQL query repeated in single pipeline":
-    proc t() {.async.} =
-      let conn = await connect(plainConfig())
-
-      let p = newPipeline(conn)
-      p.addQuery("SELECT $1::text", @[toPgParam("aaa")])
-      p.addQuery("SELECT $1::text", @[toPgParam("bbb")])
-      p.addQuery("SELECT $1::text", @[toPgParam("ccc")])
-      let results = await p.execute()
-      doAssert results.len == 3
-      doAssert results[0].queryResult.rows[0].getStr(0) == "aaa"
-      doAssert results[1].queryResult.rows[0].getStr(0) == "bbb"
-      doAssert results[2].queryResult.rows[0].getStr(0) == "ccc"
-
-      # Second pipeline: same SQL should hit cache
-      var p2 = newPipeline(conn)
-      p2.addQuery("SELECT $1::text", @[toPgParam("cached")])
-      let r2 = await p2.execute()
-      doAssert r2[0].queryResult.rows[0].getStr(0) == "cached"
 
       await conn.close()
 

@@ -73,10 +73,14 @@ suite "pg_bytes bounded copies":
     check dst == @[0'u8, 1, 2, 0]
     let empty: seq[byte] = @[]
     writeBytesAt(dst, 0, empty) # empty is a no-op
+    writeBytesAt(dst, 4, empty) # also at the end of dst
     check dst == @[0'u8, 1, 2, 0]
     let tooLong = @[9'u8, 9]
     expect PgProtocolError:
       writeBytesAt(dst, 3, tooLong)
+    let longerThanDst = @[9'u8, 9, 9, 9, 9]
+    expect PgProtocolError:
+      writeBytesAt(dst, 0, longerThanDst)
     let one = @[1'u8]
     expect PgProtocolError:
       writeBytesAt(dst, -1, one)
@@ -98,9 +102,19 @@ suite "pg_bytes bounded copies":
     check readBytes(src, 0, 4) == src
     check readString(src, 0, 0) == ""
     check readBytes(src, 2, 0) == newSeq[byte]()
+    # len=0 with off at the buffer end is a valid empty slice
+    check readString(src, 4, 0) == ""
+    check readBytes(src, 4, 0).len == 0
     expect PgProtocolError:
       discard readString(src, 2, 3)
     expect PgProtocolError:
+      discard readBytes(src, 2, 3)
+    expect PgProtocolError:
+      discard readString(src, -1, 1)
+    expect PgProtocolError:
       discard readBytes(src, -1, 1)
+    # negative len must not reach newString(-1)/newSeq(-1) Defects
     expect PgProtocolError:
       discard readString(src, 0, -1)
+    expect PgProtocolError:
+      discard readBytes(src, 0, -1)
