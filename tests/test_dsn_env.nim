@@ -7,6 +7,7 @@ import std/[unittest, os, tempfiles, strutils, tables, importutils]
 import ../async_postgres/[async_backend, pg_connection]
 import ../async_postgres/pg_connection/dsn {.all.}
 import ../async_postgres/pg_connection/types
+from ../async_postgres/pg_protocol import PgProtocolVersion
 when defined(posix):
   from std/posix import geteuid
 
@@ -237,7 +238,6 @@ suite "parseDsn: environment variables":
       ("PGSSLMINPROTOCOLVERSION", "TLSv1.3"),
       ("PGSSLMAXPROTOCOLVERSION", "TLSv1.1"),
       ("PGGSSENCMODE", "require"),
-      ("PGMINPROTOCOLVERSION", "3.2"),
     ]:
       let msg = parseError("", fakeEnv({name: val}))
       check msg.startsWith(name & ": ")
@@ -262,8 +262,6 @@ suite "parseDsn: environment variables":
       ("PGSSLMAXPROTOCOLVERSION", "TLSv1.3"),
       ("PGGSSENCMODE", "disable"),
       ("PGGSSENCMODE", "prefer"),
-      ("PGMINPROTOCOLVERSION", "3.0"),
-      ("PGMAXPROTOCOLVERSION", "3.2"),
       ("PGKRBSRVNAME", "postgres"),
       ("PGGSSLIB", "gssapi"),
       ("PGGSSDELEGATION", "1"),
@@ -864,10 +862,9 @@ suite "parseDsn: libpq keywords this client lacks, in the string":
   test "one whose value already holds is dropped, not sent to the server":
     for dsn in [
       "host=h gssencmode=disable krbsrvname=postgres tcp_user_timeout=0",
-      "host=h max_protocol_version=3.0", "host=h max_protocol_version=3.2",
-      "host=h max_protocol_version=latest", "host=h tcp_user_timeout=00",
-      "host=h tcp_user_timeout=+0", "host=h tcp_user_timeout=-1",
-      "host=h tcp_user_timeout=' 0 '", "postgresql://h/db?tcp_user_timeout=00",
+      "host=h tcp_user_timeout=00", "host=h tcp_user_timeout=+0",
+      "host=h tcp_user_timeout=-1", "host=h tcp_user_timeout=' 0 '",
+      "postgresql://h/db?tcp_user_timeout=00",
       "host=h fallback_application_name=app sslcertmode=allow",
       "host=h sslcertmode=disable",
       "postgresql://h/db?gssencmode=prefer&ssl_min_protocol_version=TLSv1.2",
@@ -883,7 +880,6 @@ suite "parseDsn: libpq keywords this client lacks, in the string":
       ("postgresql://h/db?sslcertmode=require", "sslcertmode"),
       ("host=h ssl_min_protocol_version=TLSv1.3", "ssl_min_protocol_version"),
       ("host=h gssencmode=require", "gssencmode"),
-      ("host=h min_protocol_version=3.2", "min_protocol_version"),
     ]:
       let msg = parseError(dsn, DsnEnv())
       check msg == key & " is not supported by this client"
@@ -903,6 +899,9 @@ suite "parseDsn: libpq keywords this client lacks, in the string":
       ("host=h sslcertmode=", "sslcertmode"),
       ("host=h tcp_user_timeout=", "tcp_user_timeout"),
       ("host=h max_protocol_version=", "max_protocol_version"),
+      ("host=h min_protocol_version=3.1", "min_protocol_version"),
+      ("host=h min_protocol_version=", "min_protocol_version"),
+      ("host=h min_protocol_version=LATEST", "min_protocol_version"),
     ]:
       let msg = parseError(dsn, DsnEnv())
       check msg.startsWith("invalid " & key & " value (len=")
@@ -1282,3 +1281,88 @@ suite "parseDsn: libpq's default TLS files":
       var off = env
       off.enabled = false
       check parseDsnWith("host=h sslmode=require", off).sslRootCert == ""
+
+suite "parseDsn: protocol version":
+  test "3.0, 3.2 and latest are read from the string":
+    for (dsn, minV, maxV) in [
+      ("host=h", pv30, pv30),
+      ("host=h max_protocol_version=3.2", pv30, pv32),
+      ("host=h max_protocol_version=latest", pv30, high(PgProtocolVersion)),
+      ("host=h min_protocol_version=3.0 max_protocol_version=3.0", pv30, pv30),
+      ("host=h min_protocol_version=3.2 max_protocol_version=3.2", pv32, pv32),
+      ("postgresql://h/db?max_protocol_version=3.2", pv30, pv32),
+    ]:
+      checkpoint dsn
+      let cfg = parseDsn(dsn, environment = false)
+      check cfg.minProtocolVersion == minV
+      check cfg.maxProtocolVersion == maxV
+      check cfg.extraParams.len == 0
+
+  test "a minimum alone above 3.0 lifts the maximum to latest":
+    for dsn in ["host=h min_protocol_version=3.2", "host=h min_protocol_version=latest"]:
+      let cfg = parseDsn(dsn, environment = false)
+      check cfg.minProtocolVersion == pv32
+      check cfg.maxProtocolVersion == high(PgProtocolVersion)
+    # 3.0 leaves the default cap alone.
+    check parseDsn("host=h min_protocol_version=3.0", environment = false).maxProtocolVersion ==
+      pv30
+
+  test "the environment and a service file count as given":
+    let cfg = parseDsnWith("host=h", fakeEnv({"PGMINPROTOCOLVERSION": "3.2"}))
+    check cfg.minProtocolVersion == pv32
+    check cfg.maxProtocolVersion == pv32
+    check parseDsnWith("host=h", fakeEnv({"PGMAXPROTOCOLVERSION": "latest"})).maxProtocolVersion ==
+      pv32
+    withTempDir:
+      let file = dir / "s.conf"
+      writeFile(file, "[a]\nmax_protocol_version=3.2\n")
+      let fromService = parseDsnWith("service=a", fakeEnv({"PGSERVICEFILE": file}))
+      check fromService.maxProtocolVersion == pv32
+      # A maximum from anywhere stops the lift.
+      check parseError(
+        "service=a min_protocol_version=3.2",
+        fakeEnv({"PGSERVICEFILE": file, "PGMAXPROTOCOLVERSION": "3.0"}),
+      ) == "" # the service's max wins over the variable
+      writeFile(file, "[a]\nmax_protocol_version=3.0\n")
+      let msg = parseError(
+        "service=a min_protocol_version=3.2", fakeEnv({"PGSERVICEFILE": file})
+      )
+      check msg.startsWith("service file \"" & file & "\", line 2: ")
+      check "min_protocol_version 3.2 is greater than max_protocol_version 3.0" in msg
+
+  test "a minimum above the maximum names where each came from":
+    check parseError(
+      "host=h min_protocol_version=3.2 max_protocol_version=3.0", DsnEnv()
+    ) == "min_protocol_version 3.2 is greater than max_protocol_version 3.0"
+    let msg = parseError(
+      "host=h max_protocol_version=3.0", fakeEnv({"PGMINPROTOCOLVERSION": "3.2"})
+    )
+    check msg.startsWith("PGMINPROTOCOLVERSION: ")
+
+  test "a _pq_. startup parameter is rejected with its origin":
+    check "protocol extension" in parseError("host=h _pq_.foo=1", DsnEnv())
+    check "protocol extension" in parseError("postgresql://h/db?_pq_.foo=1", DsnEnv())
+    withTempDir:
+      let file = dir / "s.conf"
+      writeFile(file, "[a]\n_pq_.x=1\n")
+      check parseError("service=a", fakeEnv({"PGSERVICEFILE": file})).startsWith(
+        "service file \"" & file & "\", line 2: "
+      )
+
+suite "ConnConfig: protocol version checks":
+  test "connect-time validation rejects min above max and _pq_. parameters":
+    var cfg = ConnConfig(host: "h", port: 5432, minProtocolVersion: pv32)
+    expect PgConfigError:
+      validateConnConfig(cfg)
+    cfg.maxProtocolVersion = pv32
+    validateConnConfig(cfg)
+    cfg.extraParams = @[("_pq_.x", "1")]
+    expect PgConfigError:
+      validateConnConfig(cfg)
+
+  test "initConnConfig takes both bounds":
+    let cfg =
+      initConnConfig(host = "h", minProtocolVersion = pv32, maxProtocolVersion = pv32)
+    check cfg.minProtocolVersion == pv32
+    expect PgConfigError:
+      discard initConnConfig(host = "h", minProtocolVersion = pv32)

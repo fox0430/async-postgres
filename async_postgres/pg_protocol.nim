@@ -77,6 +77,12 @@ type
     typeMod*: int32
     formatCode*: int16
 
+  PgProtocolVersion* = enum
+    ## Frontend/backend protocol version. 3.1 was skipped by PostgreSQL;
+    ## later versions go at the end so `high` stays "latest".
+    pv30 = "3.0"
+    pv32 = "3.2" ## PostgreSQL 18+: cancel keys of 4 to 256 bytes.
+
   CopyFormat* = enum
     ## Wire format for COPY operations.
     cfText = 0
@@ -97,7 +103,7 @@ type
       saslFinalData*: seq[byte]
     of bmkBackendKeyData:
       backendPid*: int32
-      backendSecretKey*: int32
+      backendSecretKey*: seq[byte] ## 4 bytes under 3.0, up to 256 under 3.2.
     of bmkBindComplete, bmkCloseComplete, bmkNoData, bmkEmptyQueryResponse,
         bmkParseComplete, bmkPortalSuspended, bmkCopyDone:
       discard
@@ -113,7 +119,8 @@ type
     of bmkErrorResponse:
       errorFields*: seq[ErrorField]
     of bmkNegotiateProtocolVersion:
-      newestMinorVersion*: int32
+      negotiatedVersion*: int32
+        ## Full version number the server offers, e.g. 196608 for 3.0.
       unrecognizedOptions*: seq[string]
     of bmkNoticeResponse:
       noticeFields*: seq[ErrorField]
@@ -307,6 +314,10 @@ const
     ## growth (and OOM) by advertising an int32-max length. PostgreSQL itself
     ## bounds individual values by `MaxAllocSize` (~1 GiB - 1), so legitimate
     ## traffic stays well below this cap.
+
+  MinCancelKeyLen* = 4
+  MaxCancelKeyLen* = 256
+    ## Cancel key bounds from protocol 3.2; 3.0 keys are always 4 bytes.
 
   MaxNegotiateProtocolOptions* = 1024
     ## Upper bound on the `_pq_.*` option count in `NegotiateProtocolVersion`.
@@ -617,10 +628,19 @@ proc checkStartupBudget*(budget: int64) =
       "encodeStartup: total payload exceeds protocol maximum of " & $maxInt32Len,
     )
 
+func wireVersion*(v: PgProtocolVersion): int32 =
+  ## Protocol version as sent on the wire: major in the high 16 bits.
+  case v
+  of pv30: 196608'i32
+  of pv32: 196610'i32
+
 proc encodeStartup*(
-    user: string, database: string, extraParams: openArray[(string, string)] = []
+    user: string,
+    database: string,
+    extraParams: openArray[(string, string)] = [],
+    version = pv30,
 ): seq[byte] {.raises: [PgTypeError, PgProtocolError].} =
-  ## Encode StartupMessage (v3.0). Raises ``PgTypeError`` for NUL, for an empty
+  ## Encode StartupMessage requesting `version`. Raises ``PgTypeError`` for NUL, for an empty
   ## key, and for Int32 overflow.
   ##
   ## The explicit ``raises`` on the ``encode*`` group machine-checks the contract:
@@ -643,7 +663,7 @@ proc encodeStartup*(
   checkStartupBudget(startupBudget)
   result = newSeqOfCap[byte](int(startupBudget))
   result.addInt32(0) # length placeholder
-  result.addInt32(196608) # protocol version 3.0
+  result.addInt32(version.wireVersion)
   result.addCString(startupUserKey, "startup parameter key")
   result.addCString(user, "user")
   if database.len > 0:
@@ -1088,12 +1108,30 @@ proc encodeTerminate*(): seq[byte] {.raises: [].} =
   result = @[byte('X'), 0'u8, 0'u8, 0'u8, 4'u8]
 
 proc encodeCancelRequest*(pid: int32, secretKey: int32): seq[byte] {.raises: [].} =
-  ## Encode a CancelRequest message to abort a running query.
+  ## Encode a CancelRequest message with a 4-byte (protocol 3.0) key.
   result = newSeqOfCap[byte](16)
   result.addInt32(16)
   result.addInt32(80877102)
   result.addInt32(pid)
   result.addInt32(secretKey)
+
+proc encodeCancelRequest*(
+    pid: int32, secretKey: openArray[byte]
+): seq[byte] {.raises: [PgTypeError].} =
+  ## Encode a CancelRequest message with the key from BackendKeyData. Raises
+  ## ``PgTypeError`` unless the key is 4 to 256 bytes.
+  if secretKey.len < MinCancelKeyLen or secretKey.len > MaxCancelKeyLen:
+    raise newException(
+      PgTypeError,
+      "encodeCancelRequest: cancel key must be " & $MinCancelKeyLen & " to " &
+        $MaxCancelKeyLen & " bytes, got " & $secretKey.len,
+    )
+  let total = 12 + secretKey.len
+  result = newSeqOfCap[byte](total)
+  result.addInt32(int32(total))
+  result.addInt32(80877102)
+  result.addInt32(pid)
+  result.add(secretKey)
 
 proc checkCopyDataLen*(dataLen: int) {.inline.} =
   ## Guard CopyData Int32 length (payload+4). Exported for testing only.
@@ -1193,12 +1231,17 @@ proc parseAuthentication(body: openArray[byte]): BackendMessage =
     raise newException(PgProtocolError, "Unknown authentication type: " & $authType)
 
 proc parseBackendKeyData(body: openArray[byte]): BackendMessage =
-  if body.len < 8:
+  if body.len < 4 + MinCancelKeyLen:
     raise newException(PgProtocolError, "BackendKeyData message too short")
+  if body.len > 4 + MaxCancelKeyLen:
+    raise newException(
+      PgProtocolError,
+      "BackendKeyData: cancel key of " & $(body.len - 4) & " bytes exceeds maximum of " &
+        $MaxCancelKeyLen,
+    )
   result = BackendMessage(kind: bmkBackendKeyData)
   result.backendPid = decodeInt32(body, 0)
-  result.backendSecretKey = decodeInt32(body, 4)
-  rejectTrailing(body, 8, "BackendKeyData")
+  result.backendSecretKey = @(body.toOpenArray(4, body.len - 1))
 
 proc parseCommandComplete(body: openArray[byte]): BackendMessage =
   result = BackendMessage(kind: bmkCommandComplete)
@@ -1359,7 +1402,7 @@ proc parseNegotiateProtocolVersion(body: openArray[byte]): BackendMessage =
   if body.len < 8:
     raise newException(PgProtocolError, "NegotiateProtocolVersion message too short")
   result = BackendMessage(kind: bmkNegotiateProtocolVersion)
-  result.newestMinorVersion = decodeInt32(body, 0)
+  result.negotiatedVersion = decodeInt32(body, 0)
   let n = decodeInt32(body, 4)
   if n < 0:
     raise newException(

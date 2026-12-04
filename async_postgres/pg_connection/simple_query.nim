@@ -268,7 +268,16 @@ proc cancelRound(
 
 proc cancelWithin(conn: PgConnection, timeout: Duration) {.async.} =
   ## ``cancel`` giving up after ``timeout``.
-  let msg = encodeCancelRequest(conn.pid, conn.secretKey)
+  # Before encoding: a missing or bad key is the connection's, not a type fault.
+  if conn.cancelKey.len == 0:
+    raise newException(PgConnectionError, "no cancellation key received")
+  if conn.cancelKey.len notin MinCancelKeyLen .. MaxCancelKeyLen:
+    raise newException(
+      PgConnectionError,
+      "cancellation key of " & $conn.cancelKey.len & " bytes; expected " &
+        $MinCancelKeyLen & " to " & $MaxCancelKeyLen,
+    )
+  let msg = encodeCancelRequest(conn.pid, conn.cancelKey)
   # The session's own address: another the host resolves to may be another
   # server, which would ignore the request.
   let targets = conn.cancelTarget
@@ -307,7 +316,9 @@ proc cancel*(conn: PgConnection): Future[void] =
   ## protected than the session that delivered it.
   ##
   ## Raises ``PgTimeoutError`` if the whole exchange takes longer than
-  ## ``connectTimeout`` or 10 seconds, whichever is longer.
+  ## ``connectTimeout`` or 10 seconds, whichever is longer, and
+  ## ``PgConnectionError`` if the server sent no ``BackendKeyData`` or the
+  ## key is not 4 to 256 bytes.
   # A link that needs a long `connectTimeout` needs it for the cancel's dial
   # and handshake too.
   conn.cancelWithin(max(milliseconds(cancelTimeoutMs), conn.config.connectTimeout))

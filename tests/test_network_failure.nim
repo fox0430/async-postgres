@@ -50,6 +50,11 @@ proc mockConfig(port: int): ConnConfig =
     sslMode: sslDisable,
   )
 
+proc keyedConn(port: int, config: ConnConfig): PgConnection =
+  ## A connection holding a cancel key, as one past startup does.
+  result = newPgConnection("127.0.0.1", port, config)
+  result.noteBackendKeyData(1234, @(encodeInt32(5678)))
+
 when compileOption("threads"):
   var lookupHeld: Atomic[bool]
   var lookupsStarted, lookupsDone: Atomic[int]
@@ -130,7 +135,7 @@ suite "Dial":
     proc testBody(): Future[bool] {.async.} =
       let ms = startMockServer()
       let accepted = ms.accept()
-      let conn = newPgConnection("127.0.0.1", ms.port, mockConfig(ms.port))
+      let conn = keyedConn(ms.port, mockConfig(ms.port))
       let cancelling = conn.cancel()
       let cancelClient = await accepted
       discard await readN(cancelClient, 16)
@@ -150,7 +155,7 @@ suite "Dial":
       let accepted = ms.accept()
       var config = mockConfig(ms.port)
       config.connectTimeout = nanoseconds(int64.high - 1)
-      let conn = newPgConnection("127.0.0.1", ms.port, config)
+      let conn = keyedConn(ms.port, config)
       let cancelling = conn.cancel()
       let cancelClient = await accepted
       discard await readN(cancelClient, 16)
@@ -164,7 +169,7 @@ suite "Dial":
     proc testBody(): Future[(bool, bool)] {.async.} =
       let ms = startMockServer()
       let accepted = ms.accept()
-      let conn = newPgConnection("127.0.0.1", ms.port, mockConfig(ms.port))
+      let conn = keyedConn(ms.port, mockConfig(ms.port))
       let cancelling = conn.cancelWithin(milliseconds(100))
       let cancelClient = await accepted
       discard await readN(cancelClient, 16)

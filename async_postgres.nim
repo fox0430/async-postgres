@@ -330,6 +330,7 @@ export pg_protocol.FrontendMessageKind
 export pg_protocol.BackendMessageKind
 export pg_protocol.DescribeKind
 export pg_protocol.TransactionStatus
+export pg_protocol.PgProtocolVersion
 export pg_protocol.FieldDescription
 export pg_protocol.CopyFormat
 export pg_protocol.BackendMessage

@@ -250,6 +250,19 @@ suite "E2E: Logical Replication":
 
     waitFor t()
 
+  test "a replication connection speaks protocol 3.2":
+    proc t() {.async.} =
+      var cfg = plainConfig()
+      cfg.minProtocolVersion = pv32
+      cfg.maxProtocolVersion = pv32
+      let conn = await connectReplication(cfg)
+      doAssert conn.protocolVersion == pv32
+      let info = await conn.identifySystem()
+      doAssert info.dbName == PgDatabase
+      await conn.close()
+
+    waitFor t()
+
   test "create and drop temporary replication slot":
     proc t() {.async.} =
       let conn = await connectReplication(plainConfig())

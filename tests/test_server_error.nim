@@ -1244,7 +1244,8 @@ suite "isTransientError":
       let ms = startMockServer()
       let port = ms.port
       await closeServer(ms)
-      let conn = PgConnection(host: "127.0.0.1", port: port)
+      let conn =
+        PgConnection(host: "127.0.0.1", port: port, cancelKey: @[0'u8, 0, 0, 1])
       try:
         await conn.cancel()
       except CatchableError as e:
@@ -1260,7 +1261,7 @@ suite "isTransientError":
     proc cancelVia(dir: string): ref CatchableError =
       proc testBody(): Future[ref CatchableError] {.async.} =
         try:
-          await PgConnection(host: dir, port: 5432).cancel()
+          await PgConnection(host: dir, port: 5432, cancelKey: @[0'u8, 0, 0, 1]).cancel()
         except CatchableError as e:
           result = e
 

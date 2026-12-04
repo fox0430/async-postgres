@@ -839,11 +839,13 @@ proc nextMessage*(
       # After the caps, so the value quoted in the error stays bounded.
       conn.checkPinnedParamStatus(m.paramName, m.paramValue)
       continue
-    if res.message.kind == bmkNegotiateProtocolVersion:
-      # Informational per libpq; record and drop so callers never see it.
-      let m = res.message
-      conn.noteNegotiatedProtocol(m.newestMinorVersion, m.unrecognizedOptions)
-      continue
+    if res.message.kind == bmkNegotiateProtocolVersion and conn.state != csAuthentication:
+      # Raised here, not returned: loops that drain to ReadyForQuery would
+      # drop it unseen. The server sends it only before authentication.
+      conn.markClosed()
+      raise newException(
+        PgProtocolError, "unexpected NegotiateProtocolVersion after startup"
+      )
     if res.message.kind == bmkDataRow:
       # Reached only with no RowData and no skip: a described result is parsed
       # in place above, and a skipped row comes back as `psDataRow`. So a row

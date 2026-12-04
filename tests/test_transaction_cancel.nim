@@ -43,6 +43,7 @@ when hasChronos:
       txStatus: tsIdle,
       serverParams: initTable[string, string](),
       createdAt: Moment.now(),
+      cancelKey: @[0'u8, 0, 0, 1], # without one, cancel would not dial
     )
     return (conn, server, serverTransport)
 

@@ -33,7 +33,7 @@ type AuthStep = enum
 # Error message helpers
 
 proc startupError(
-    fields: seq[ErrorField], providedCredentials: bool, passFileNote = ""
+    fields: seq[ErrorField], providedCredentials: bool, passFileNote = "", hint = ""
 ): ref PgConnectionError =
   ## The server refused the session; keep its fields so callers can tell a
   ## bad password from a server that is still starting up. A refused password
@@ -41,6 +41,8 @@ proc startupError(
   var msg = formatError(fields)
   if passFileNote.len > 0 and getErrorField(fields, 'C') == SqlStateInvalidPassword:
     msg.add("\n" & passFileNote)
+  if hint.len > 0:
+    msg.add("\n" & hint) # own line: not part of the server's HINT/DETAIL
   newStartupError(msg, newPgQueryError(fields), providedCredentials)
 
 proc foldFailures(
@@ -113,6 +115,79 @@ proc checkPreV3Error(conn: PgConnection) {.async.} =
   if forkFailed:
     raise newException(PgUnavailableError, text)
   raise newException(PgConnectionError, text)
+
+# Protocol version negotiation
+
+const SqlStateFeatureNotSupported = "0A000"
+
+const GreaseVersion = (3'i32 shl 16) or 9999'i32
+  ## Reserved by PostgreSQL to test version negotiation; never a real offer.
+
+proc versionText(v: int32): string =
+  $(v shr 16) & "." & $(v and 0xFFFF)
+
+proc acceptNegotiation(
+    msg: BackendMessage, requested, minVersion: PgProtocolVersion
+): PgProtocolVersion =
+  ## The version a ``NegotiateProtocolVersion`` reply settles on, checked as
+  ## libpq checks it (``pqGetNegotiateProtocolVersion3``).
+  let v = msg.negotiatedVersion
+  template bad(text: string) =
+    raise newException(PgProtocolError, text)
+
+  if v == GreaseVersion:
+    bad "server requested \"grease\" protocol version 3.9999"
+  if v > requested.wireVersion:
+    bad "server requested downgrade to a higher-numbered version"
+  if v < pv30.wireVersion:
+    bad "server requested downgrade to pre-3.0 protocol version"
+  if v == ((3'i32 shl 16) or 1'i32):
+    bad "server requested downgrade to non-existent 3.1 protocol version"
+  if v == requested.wireVersion and msg.unrecognizedOptions.len == 0:
+    bad "server negotiated but asks for no changes"
+  var found = false
+  for pv in PgProtocolVersion:
+    if pv.wireVersion == v:
+      result = pv
+      found = true
+  if not found:
+    bad "server requested unknown protocol version " & versionText(v)
+  if result < minVersion:
+    raise newException(
+      PgSecurityError,
+      "server only supports protocol version " & $result &
+        ", but min_protocol_version was set to " & $minVersion,
+    )
+  if msg.unrecognizedOptions.len > 0:
+    # This client sends no `_pq_.` options (validateConnConfig rejects them).
+    bad "server reported an unsupported parameter that was not requested"
+
+proc versionHint(config: ConnConfig): string =
+  ## Appended to a startup failure that may be a peer choking on the version.
+  result =
+    "protocol " & $config.maxProtocolVersion &
+    " was requested; a server or pooler that predates protocol negotiation may reject it"
+  if config.minProtocolVersion == pv30:
+    result.add " (max_protocol_version=3.0, or maxProtocolVersion = pv30)"
+
+proc withVersionHint(
+    e: ref PgConnectionError, config: ConnConfig
+): ref PgConnectionError =
+  ## A transport failure with the hint, same class so ``retryAdvice`` holds.
+  # A new error, not `e.msg.add`: asyncdispatch cuts a message at its first
+  # traceback when re-raised.
+  # A subclass names its own cause; rebuilding it as the base would lose that.
+  if e of PgProtocolError or e of PgSecurityError or e of PgTimeoutError:
+    return e
+  let msg = oneLine(e.msg) & "; " & versionHint(config)
+  if e of PgUnavailableError:
+    (ref PgUnavailableError)(
+      msg: msg, parent: e, serverError: e.serverError, attempts: e.attempts
+    )
+  else:
+    (ref PgConnectionError)(
+      msg: msg, parent: e, serverError: e.serverError, attempts: e.attempts
+    )
 
 # Authentication policy helpers
 
@@ -644,14 +719,28 @@ proc connectToHostImpl(
       startupParams.add(("TimeZone", timeZone.get))
     if config.applicationName.len > 0:
       startupParams.add(("application_name", config.applicationName))
-    await conn.sendMsg(encodeStartup(creds.user, config.database, startupParams))
+    await conn.sendMsg(
+      encodeStartup(
+        creds.user, config.database, startupParams, config.maxProtocolVersion
+      )
+    )
+    conn.noteProtocolVersion(config.maxProtocolVersion)
     conn.markState(csAuthentication)
-    await conn.checkPreV3Error()
+    let hintable = config.maxProtocolVersion > pv30
+    try:
+      await conn.checkPreV3Error()
+    except PgConnectionError as e:
+      # Closed without a byte: what pgcat and Odyssey 1.5 do to 3.2.
+      if hintable and conn.recvBufLen() == 0:
+        raise e.withVersionHint(config)
+      raise e
 
     # Authentication loop
     var authStep = asNone
     # Reported only once startup completes, so a failed attempt stays quiet.
     var cbLost = false
+    var negotiated = false
+    var answered = false # any auth request or 'v': the version got past the peer
 
     block authLoop:
       while true:
@@ -659,7 +748,21 @@ proc connectToHostImpl(
           let msg = opt.get
           if msg.kind in bmkAuthenticationOk .. bmkAuthenticationSASLFinal:
             advanceAuth(msg, authStep, scramState, config)
+          let firstReply = not answered
+          if msg.kind != bmkErrorResponse:
+            answered = true
           case msg.kind
+          of bmkNegotiateProtocolVersion:
+            if negotiated:
+              raise newException(
+                PgProtocolError, "received duplicate protocol negotiation message"
+              )
+            negotiated = true
+            conn.noteProtocolVersion(
+              acceptNegotiation(
+                msg, config.maxProtocolVersion, config.minProtocolVersion
+              )
+            )
           of bmkAuthenticationOk:
             break authLoop
           # The advisory hooks fire only for a request the client answers.
@@ -709,7 +812,17 @@ proc connectToHostImpl(
           of bmkAuthenticationSASLFinal:
             discard # verified by advanceAuth
           of bmkErrorResponse:
-            raise startupError(msg.errorFields, creds.provided, creds.passFileNote)
+            # Old servers (0A000), PgBouncer before 1.23 and CockroachDB before
+            # 26.1 (08P01) refuse the version itself.
+            let hint =
+              if hintable and firstReply and
+                  getErrorField(msg.errorFields, 'C') in
+                  [SqlStateProtocolViolation, SqlStateFeatureNotSupported]:
+                versionHint(config)
+              else:
+                ""
+            raise
+              startupError(msg.errorFields, creds.provided, creds.passFileNote, hint)
           else:
             # As libpq: skipping it would wait for an AuthenticationOk that
             # never comes.
@@ -729,6 +842,13 @@ proc connectToHostImpl(
           # nextMessage, so it is never returned here.
           case msg.kind
           of bmkBackendKeyData:
+            # 3.2 may still carry a 4-byte key (libpq accepts it too).
+            if conn.protocolVersion == pv30 and msg.backendSecretKey.len != 4:
+              raise newException(
+                PgProtocolError,
+                "BackendKeyData: cancel key of " & $msg.backendSecretKey.len &
+                  " bytes under protocol 3.0",
+              )
             conn.noteBackendKeyData(msg.backendPid, msg.backendSecretKey)
           of bmkReadyForQuery:
             conn.txStatus = msg.txStatus

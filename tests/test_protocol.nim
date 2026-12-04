@@ -309,6 +309,11 @@ suite "Frontend encoding":
     # Ends with null terminator
     check msg[^1] == 0'u8
 
+  test "encodeStartup requests protocol 3.2":
+    let msg = encodeStartup("u", "d", version = pv32)
+    check msg[4 .. 7] == @[0'u8, 3, 0, 2]
+    check decodeInt32(encodeStartup("u", "d", [], pv30), 4) == 196608
+
   test "encodeStartup - extra params":
     let msg = encodeStartup("u", "d", {"application_name": "test"})
     let s = cast[string](msg[8 .. ^1])
@@ -569,6 +574,28 @@ suite "Frontend encoding":
     check decodeInt32(msg, 4) == 80877102'i32
     check decodeInt32(msg, 8) == 1234'i32
     check decodeInt32(msg, 12) == 5678'i32
+
+  test "encodeCancelRequest with a byte key matches the int32 form at 4 bytes":
+    check encodeCancelRequest(1234, encodeInt32(5678)) == encodeCancelRequest(
+      1234, 5678
+    )
+
+  test "encodeCancelRequest with a 32-byte key":
+    var key = newSeq[byte](32)
+    for i in 0 ..< key.len:
+      key[i] = byte(i + 1)
+    let msg = encodeCancelRequest(1234, key)
+    check msg.len == 44
+    check decodeInt32(msg, 0) == 44'i32
+    check decodeInt32(msg, 4) == 80877102'i32
+    check decodeInt32(msg, 8) == 1234'i32
+    check msg[12 .. ^1] == key
+
+  test "encodeCancelRequest accepts 256 bytes and rejects 3 or 257":
+    check encodeCancelRequest(1, newSeq[byte](256)).len == 268
+    for n in [0, 3, 257]:
+      expect PgTypeError:
+        discard encodeCancelRequest(1, newSeq[byte](n))
 
   test "encodeCopyData":
     var msg: seq[byte]
@@ -900,7 +927,26 @@ suite "Backend decoding":
     check res.state == psComplete
     check res.message.kind == bmkBackendKeyData
     check res.message.backendPid == 42
-    check res.message.backendSecretKey == 12345
+    check res.message.backendSecretKey == @(encodeInt32(12345))
+
+  test "BackendKeyData accepts keys of 4 to 256 bytes":
+    for n in [4, 5, 32, 256]:
+      var body: seq[byte] = @[]
+      body.addInt32(7)
+      for i in 0 ..< n:
+        body.add(byte(i and 0xFF))
+      var buf = buildMsg('K', body)
+      let res = parseBackendMessage(buf)
+      check res.message.backendPid == 7
+      check res.message.backendSecretKey == body[4 .. ^1]
+
+  test "BackendKeyData rejects a key over 256 bytes":
+    var body: seq[byte] = @[]
+    body.addInt32(7)
+    body.add(newSeq[byte](257))
+    var buf = buildMsg('K', body)
+    expect PgProtocolError:
+      discard parseBackendMessage(buf)
 
   test "ReadyForQuery - idle":
     var buf = buildMsg('Z', @[byte('I')])
@@ -1187,15 +1233,7 @@ suite "Backend decoding":
       var buf = buildMsg('R', body)
       expect PgProtocolError:
         discard parseBackendMessage(buf)
-    # BackendKeyData (8 bytes) + junk
-    block:
-      var body: seq[byte] = @[]
-      body.addInt32(1)
-      body.addInt32(2)
-      body.add(0x99'u8)
-      var buf = buildMsg('K', body)
-      expect PgProtocolError:
-        discard parseBackendMessage(buf)
+    # BackendKeyData has no trailer: past the pid, every byte is key (3.2).
     # CommandComplete + junk after the tag NUL
     block:
       var body: seq[byte] = @[]
@@ -1291,18 +1329,18 @@ suite "Backend decoding":
 
   test "NegotiateProtocolVersion: no unrecognised options":
     var body: seq[byte] = @[]
-    body.addInt32(0) # newest supported minor version
+    body.addInt32(196608) # full version number, as the server sends it
     body.addInt32(0) # zero unrecognised options
     var buf = buildMsg('v', body)
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkNegotiateProtocolVersion
-    check res.message.newestMinorVersion == 0
+    check res.message.negotiatedVersion == 196608
     check res.message.unrecognizedOptions.len == 0
 
   test "NegotiateProtocolVersion: two unrecognised _pq_.* options":
     var body: seq[byte] = @[]
-    body.addInt32(3) # server supports up to minor 3
+    body.addInt32(196610)
     body.addInt32(2)
     body.addCString("_pq_.foo")
     body.addCString("_pq_.bar")
@@ -1310,7 +1348,7 @@ suite "Backend decoding":
     let res = parseBackendMessage(buf)
     check res.state == psComplete
     check res.message.kind == bmkNegotiateProtocolVersion
-    check res.message.newestMinorVersion == 3
+    check res.message.negotiatedVersion == 196610
     check res.message.unrecognizedOptions == @["_pq_.foo", "_pq_.bar"]
 
   test "NegotiateProtocolVersion: body too short raises":
