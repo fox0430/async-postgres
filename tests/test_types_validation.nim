@@ -1829,9 +1829,10 @@ suite "Out-of-contract inputs raise PgTypeError, not a Defect":
     )
     expect PgTypeError:
       discard tsRow.getTimestamp(0)
-    let dateRow = mkRow(@[some(toBytes("5874898-01-01"))], @[mkField(OidDate, 0)])
-    expect PgTypeError:
-      discard dateRow.getDate(0)
+    for year in ["5874898", "999999999999"]:
+      let dateRow = mkRow(@[some(toBytes(year & "-01-01"))], @[mkField(OidDate, 0)])
+      expect PgTypeError:
+        discard dateRow.getDate(0)
     let rangeRow = mkRow(
       @[some(toBytes("[999999999999-01-01,2000-01-01)"))], @[mkField(OidDateRange, 0)]
     )

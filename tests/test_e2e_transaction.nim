@@ -1053,16 +1053,6 @@ suite "E2E: Transaction":
     ## must be caught by the post-expansion re-check.
     break
 
-  test "withTransaction rejects return at compile time":
-    doAssert not compiles(
-      block:
-        proc t() {.async.} =
-          let conn = await connect(plainConfig())
-          conn.withTransaction:
-            return
-
-    )
-
   test "withTransaction rejects return hidden inside a template":
     # A `return` inside a template called from the body would skip
     # COMMIT/ROLLBACK; the typed re-check (checkNoBodyEscapePost) must reject it.

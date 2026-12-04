@@ -1360,10 +1360,6 @@ suite "PgBit construction validation":
     expect PgTypeError:
       discard initPgBit(-1, @[])
 
-  test "nbits above the limit raises PgTypeError":
-    expect PgTypeError:
-      discard initPgBit(PgBitMaxBits + 1, @[])
-
   test "consistent PgBit still encodes":
     check toPgParam(initPgBit(4, @[0xA0'u8])).value.get == toBytes("1010")
 

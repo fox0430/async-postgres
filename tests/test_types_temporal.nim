@@ -902,21 +902,6 @@ suite "Timestamp/date infinity sentinels":
     check parseTimestampText("294276-12-31 23:59:59.999999").year == 294276
     check parseTimestampText("4714-11-24 00:00:00.000000Z BC").year == -4713
 
-  test "huge text years through the accessors raise PgTypeError":
-    let tsRow = mkRow(
-      @[some(toBytes("999999999999-01-01 00:00:00"))], @[mkField(OidTimestamp, 0)]
-    )
-    expect PgTypeError:
-      discard tsRow.getTimestamp(0)
-    let dateRow = mkRow(@[some(toBytes("999999999999-01-01"))], @[mkField(OidDate, 0)])
-    expect PgTypeError:
-      discard dateRow.getDate(0)
-    let rangeRow = mkRow(
-      @[some(toBytes("[999999999999-01-01,2000-01-01)"))], @[mkField(OidDateRange, 0)]
-    )
-    expect PgTypeError:
-      discard rangeRow.getDateRange(0)
-
   test "getDate binary unexpected length":
     let fields = @[mkField(OidDate, 1)]
     let row = mkRow(@[some(newSeq[byte](2))], fields) # 2 bytes (expected 4)
@@ -940,11 +925,6 @@ suite "Timestamp/date infinity sentinels":
     let row = mkRow(@[some(@[0'u8, 0, 0])], fields) # 3 bytes
     expect PgTypeError:
       discard row.getStr(0)
-
-  test "getStr binary text/varchar/bytea raw-copy":
-    let fields = @[mkField(OidText, 1)]
-    let row = mkRow(@[some(toBytes("hello"))], fields)
-    check row.getStr(0) == "hello"
 
   test "getStr binary unsupported binary-safe OID raises":
     let fields = @[mkField(OidTimestamp, 1)]

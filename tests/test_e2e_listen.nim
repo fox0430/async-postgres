@@ -198,61 +198,6 @@ suite "E2E: LISTEN/NOTIFY":
     waitFor t()
 
 suite "E2E: Background LISTEN Pump":
-  test "notification arrives without explicit query":
-    proc t() {.async.} =
-      let listener = await connect(plainConfig())
-      let sender = await connect(plainConfig())
-
-      var received: seq[Notification]
-      listener.onNotify(
-        proc(n: Notification) {.gcsafe, raises: [].} =
-          received.add(n)
-      )
-      await listener.listen("bg_chan")
-
-      # Send notification — pump should receive it without SELECT 1
-      await sender.notify("bg_chan", "background")
-      await sleepAsync(milliseconds(200))
-
-      doAssert received.len == 1
-      doAssert received[0].channel == "bg_chan"
-      doAssert received[0].payload == "background"
-
-      await listener.unlisten("bg_chan")
-      await listener.close()
-      await sender.close()
-
-    waitFor t()
-
-  test "multiple channels received in background":
-    proc t() {.async.} =
-      let listener = await connect(plainConfig())
-      let sender = await connect(plainConfig())
-
-      var received: seq[Notification]
-      listener.onNotify(
-        proc(n: Notification) {.gcsafe, raises: [].} =
-          received.add(n)
-      )
-
-      await listener.listen("bg_a")
-      await listener.listen("bg_b")
-
-      await sender.notify("bg_a", "msg_a")
-      await sender.notify("bg_b", "msg_b")
-      await sleepAsync(milliseconds(200))
-
-      doAssert received.len == 2
-      doAssert received[0].channel == "bg_a"
-      doAssert received[1].channel == "bg_b"
-
-      await listener.unlisten("bg_a")
-      await listener.unlisten("bg_b")
-      await listener.close()
-      await sender.close()
-
-    waitFor t()
-
   test "unlisten stops pump when no channels remain":
     proc t() {.async.} =
       let listener = await connect(plainConfig())

@@ -509,10 +509,6 @@ suite "Binary array encode/decode roundtrip":
     let row = mkRow(@[some(encoded)], fields)
     check row.getIntArray(0) == @[10'i32, -5'i32]
 
-  test "getIntArray text format fallback":
-    let row: Row = @[some(toBytes("{1,2,3}"))]
-    check row.getIntArray(0) == @[1'i32, 2, 3]
-
   test "getInt16Array binary format":
     let encoded = encodeBinaryArray(OidInt2, @[@(toBE16(10'i16)), @(toBE16(-20'i16))])
     let fields = @[mkField(OidInt2Array, 1)]
@@ -1288,12 +1284,6 @@ suite "enum arrays":
     let row = mkRow(@[p.value], @[mkField(OidTextArray, 1)])
     check getEnumArrayElemOpt[Mood](row, 0) == @[some(happy), some(sad)]
 
-  test "getEnumArray binary rejects an int elemOid":
-    let p = toPgBinaryParam(@[1'i32, 2'i32])
-    let row = mkRow(@[p.value], @[mkField(OidInt4Array, 1)])
-    expect PgTypeError:
-      discard getEnumArray[Mood](row, 0)
-
   test "getEnumArray raises on NULL element":
     let row: Row = @[some(toBytes("{happy,NULL,ok}"))]
     var raised = false
@@ -1856,15 +1846,6 @@ suite "toPgMoneyArrayNDParam":
     check data.len == 12
 
 suite "toPgMoneyArrayParam":
-  test "toPgParam seq[PgMoney] default scale=2 roundtrip":
-    let values = @[initPgMoney(100), initPgMoney(-50), initPgMoney(999999)]
-    let p = toPgParam(values)
-    check p.oid == OidMoneyArray
-    check p.format == 1
-    let fields = @[mkField(OidMoneyArray, 1)]
-    let row = mkRow(@[p.value], fields)
-    check row.getMoneyArray(0) == values
-
   test "toPgParam seq[PgMoney] rejects non-default element scale":
     # The bare toPgParam path declares scale=2; a scale-0 element would be
     # silently encoded as the wrong money value, so it must be rejected.

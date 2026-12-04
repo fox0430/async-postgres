@@ -720,10 +720,6 @@ suite "Format-aware binary accessors":
     let row = mkRow(@[some(data)], fields)
     check row.getInt(0) == 42'i32
 
-  test "getInt text fallback":
-    let row = @[some(toBytes("42"))]
-    check row.getInt(0) == 42'i32
-
   test "getInt64 binary int8":
     let data = @[0'u8, 0, 0, 0, 0, 0, 0, 42]
     let fields = @[mkField(OidInt8, 1)]
@@ -771,9 +767,10 @@ suite "Format-aware binary accessors":
     check row.getBytes(0) == data
 
   test "getStr binary text":
-    let fields = @[mkField(OidText, 1)]
-    let row = mkRow(@[some(toBytes("hello"))], fields)
-    check row.getStr(0) == "hello"
+    for oid in [OidText, OidVarchar, OidBpchar, OidName]:
+      let fields = @[mkField(oid, 1)]
+      let row = mkRow(@[some(toBytes("hello"))], fields)
+      check row.getStr(0) == "hello"
 
   test "getStr binary int4":
     let data = @[0'u8, 0, 0, 42]

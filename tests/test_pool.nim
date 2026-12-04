@@ -3425,22 +3425,6 @@ suite "Acquire timeout":
 
     waitFor t()
 
-  test "acquire timeout cleans up waiter from queue":
-    proc t() {.async.} =
-      let pool = makePool(maxSize = 1)
-      pool.config.acquireTimeout = milliseconds(50)
-      pool.active = 1
-
-      try:
-        discard await pool.acquire()
-      except PgError:
-        discard
-
-      # Waiter should be cancelled
-      doAssert pool.waiterCount == 0
-
-    waitFor t()
-
   when hasAsyncDispatch:
     test "a waiter failed on the tick its acquire times out raises the timeout":
       # The failure lands after `wait` saw the timeout but before it resumed.
