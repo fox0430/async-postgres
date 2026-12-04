@@ -65,23 +65,6 @@ proc int4RangeParam(): PgParam {.raises: [].} =
   # Effects follow the element type: only DateTime bounds can raise.
   toPgRangeParam(rangeOf(1'i32, 5'i32), OidInt4Range)
 
-suite "Range OID constants":
-  test "range OID values":
-    check OidInt4Range == 3904'i32
-    check OidNumRange == 3906'i32
-    check OidTsRange == 3908'i32
-    check OidTsTzRange == 3910'i32
-    check OidDateRange == 3912'i32
-    check OidInt8Range == 3926'i32
-
-  test "multirange OID values":
-    check OidInt4Multirange == 4451'i32
-    check OidNumMultirange == 4532'i32
-    check OidTsMultirange == 4533'i32
-    check OidTsTzMultirange == 4534'i32
-    check OidDateMultirange == 4535'i32
-    check OidInt8Multirange == 4536'i32
-
 suite "PgRange constructors and display":
   test "emptyRange":
     let r = emptyRange[int32]()

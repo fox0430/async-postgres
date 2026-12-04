@@ -228,7 +228,7 @@ fixture(
   getCircleArray,
 )
 
-suite "Array OID constants vs the PostgreSQL catalog":
+suite "OID constants vs the PostgreSQL catalog":
   test "scalar OIDs":
     check OidBool == 16'i32
     check OidBytea == 17'i32

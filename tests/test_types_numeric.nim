@@ -462,10 +462,6 @@ suite "PgNumeric":
     check p.value.isNone
 
 suite "PgMoney":
-  test "OID constants":
-    check OidMoney == 790'i32
-    check OidMoneyArray == 791'i32
-
   test "initPgMoney defaults and fields":
     let m = initPgMoney(123456'i64)
     check m.amount == 123456'i64

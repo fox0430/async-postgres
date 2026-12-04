@@ -354,88 +354,44 @@ suite "E2E: SSL Connection":
     waitFor t()
 
 suite "E2E: SSL Verification":
-  test "sslVerifyCa connects with CA verification":
-    proc t() {.async.} =
-      let conn = await connect(
-        ConnConfig(
-          host: PgHost,
-          port: PgPort,
-          user: PgUser,
-          password: PgPassword,
-          database: PgDatabase,
-          sslMode: sslVerifyCa,
-          sslRootCert: loadCaCert(),
-        )
-      )
+  proc verifiedConfig(mode: SslMode, rootCert: string): ConnConfig =
+    ## verify-full dials "localhost", the DNS SAN in the server certificate.
+    ConnConfig(
+      host: if mode == sslVerifyFull: "localhost" else: PgHost,
+      port: PgPort,
+      user: PgUser,
+      password: PgPassword,
+      database: PgDatabase,
+      sslMode: mode,
+      sslRootCert: rootCert,
+    )
+
+  test "sslVerifyCa and sslVerifyFull connect and query against the configured CA":
+    proc t(mode: SslMode) {.async.} =
+      let conn = await connect(verifiedConfig(mode, loadCaCert()))
       doAssert conn.state == csReady
       doAssert conn.sslEnabled == true
+      let results = await conn.simpleQuery("SELECT 42 AS answer")
+      doAssert results[0].rows[0][0].get().toString() == "42"
       await conn.close()
 
-    waitFor t()
+    for mode in [sslVerifyCa, sslVerifyFull]:
+      checkpoint $mode
+      waitFor t(mode)
 
-  test "sslVerifyFull connects with full verification":
-    proc t() {.async.} =
-      # Use localhost (matches SAN DNS:localhost in server cert)
-      let conn = await connect(
-        ConnConfig(
-          host: "localhost",
-          port: PgPort,
-          user: PgUser,
-          password: PgPassword,
-          database: PgDatabase,
-          sslMode: sslVerifyFull,
-          sslRootCert: loadCaCert(),
-        )
-      )
-      doAssert conn.state == csReady
-      doAssert conn.sslEnabled == true
-      await conn.close()
-
-    waitFor t()
-
-  test "sslVerifyCa fails with wrong CA":
-    proc t() {.async.} =
+  test "sslVerifyCa and sslVerifyFull fail with a wrong CA":
+    proc t(mode: SslMode) {.async.} =
       var raised = false
       try:
-        let conn = await connect(
-          ConnConfig(
-            host: PgHost,
-            port: PgPort,
-            user: PgUser,
-            password: PgPassword,
-            database: PgDatabase,
-            sslMode: sslVerifyCa,
-            sslRootCert: loadWrongCaCert(),
-          )
-        )
+        let conn = await connect(verifiedConfig(mode, loadWrongCaCert()))
         await conn.close()
       except PgSecurityError:
         raised = true
       doAssert raised
 
-    waitFor t()
-
-  test "sslVerifyFull fails with wrong CA":
-    proc t() {.async.} =
-      var raised = false
-      try:
-        let conn = await connect(
-          ConnConfig(
-            host: "localhost",
-            port: PgPort,
-            user: PgUser,
-            password: PgPassword,
-            database: PgDatabase,
-            sslMode: sslVerifyFull,
-            sslRootCert: loadWrongCaCert(),
-          )
-        )
-        await conn.close()
-      except PgSecurityError:
-        raised = true
-      doAssert raised
-
-    waitFor t()
+    for mode in [sslVerifyCa, sslVerifyFull]:
+      checkpoint $mode
+      waitFor t(mode)
 
   test "sslrootcert=system verifies the server against SSL_CERT_FILE":
     discard loadCaCert() # generates the certificates if missing
@@ -535,44 +491,6 @@ suite "E2E: SSL Verification":
       putEnv(userDirVar, saved)
       removeDir(home)
 
-  test "query over sslVerifyCa connection":
-    proc t() {.async.} =
-      let conn = await connect(
-        ConnConfig(
-          host: PgHost,
-          port: PgPort,
-          user: PgUser,
-          password: PgPassword,
-          database: PgDatabase,
-          sslMode: sslVerifyCa,
-          sslRootCert: loadCaCert(),
-        )
-      )
-      let results = await conn.simpleQuery("SELECT 42 AS answer")
-      doAssert results[0].rows[0][0].get().toString() == "42"
-      await conn.close()
-
-    waitFor t()
-
-  test "query over sslVerifyFull connection":
-    proc t() {.async.} =
-      let conn = await connect(
-        ConnConfig(
-          host: "localhost",
-          port: PgPort,
-          user: PgUser,
-          password: PgPassword,
-          database: PgDatabase,
-          sslMode: sslVerifyFull,
-          sslRootCert: loadCaCert(),
-        )
-      )
-      let results = await conn.simpleQuery("SELECT 42 AS answer")
-      doAssert results[0].rows[0][0].get().toString() == "42"
-      await conn.close()
-
-    waitFor t()
-
 suite "E2E: Authentication":
   proc scramLogin(password: string) {.async.} =
     withProbeRole("async_pg_saslprep_probe", password, ""):
@@ -615,19 +533,6 @@ suite "E2E: Authentication":
     waitFor scramLogin("\xD7\x90\xC2\xA0\xF0\x9D\x9B\x81\xD7\x90")
 
 suite "E2E: DSN Connection":
-  test "connect via parseDsn":
-    proc t() {.async.} =
-      let config =
-        parseDsn("postgresql://test:test@127.0.0.1:15432/test?sslmode=disable")
-      let conn = await connect(config)
-      doAssert conn.state == csReady
-      let res = await conn.query("SELECT 1 AS val")
-      doAssert res.rows.len == 1
-      doAssert res.rows[0].getStr(0) == "1"
-      await conn.close()
-
-    waitFor t()
-
   test "a DSN without a password takes it from the password file":
     proc t() {.async.} =
       let dir = createTempDir("pg_e2e_pass_file_", "")

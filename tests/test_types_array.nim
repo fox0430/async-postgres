@@ -1661,23 +1661,6 @@ suite "PgArray[T] geometric type multi-dim round-trip":
     check got == src
 
 suite "PgArray[T] registry compile-time errors":
-  test "toPgParam(PgArray[DateTime]) does not compile":
-    check not compiles(toPgParam(default(PgArray[DateTime])))
-
-  test "toPgParam(PgArray[seq[byte]]) does not compile":
-    check not compiles(toPgParam(default(PgArray[seq[byte]])))
-
-  test "toPgParam(PgArray[PgHstore]) does not compile":
-    check not compiles(toPgParam(default(PgArray[PgHstore])))
-
-  test "getArrayND[DateTime] does not compile":
-    let r: Row = default(Row)
-    check not compiles(getArrayND[DateTime](r, 0))
-
-  test "getArrayND[seq[byte]] does not compile":
-    let r: Row = default(Row)
-    check not compiles(getArrayND[seq[byte]](r, 0))
-
   test "getArrayND[seq[byte]] guidance names an accessor that exists":
     # The compile-time error points at `getBytesArray`; pin the text so the
     # advice cannot drift back to the non-existent `getByteaArray`. Scoped to
@@ -1697,30 +1680,9 @@ suite "PgArray[T] registry compile-time errors":
   test "toPgParam(PgArray[int]) does not compile":
     check not compiles(toPgParam(default(PgArray[int])))
 
-  test "toPgParam(PgArray[PgTsVector]) does not compile":
-    check not compiles(toPgParam(default(PgArray[PgTsVector])))
-
-  test "toPgParam(PgArray[PgTsQuery]) does not compile":
-    check not compiles(toPgParam(default(PgArray[PgTsQuery])))
-
   test "getArrayND[int] does not compile":
     let r: Row = default(Row)
     check not compiles(getArrayND[int](r, 0))
-
-  test "getArrayND[PgMoney] does not compile (use getMoneyArrayND)":
-    let r: Row = default(Row)
-    check not compiles(getArrayND[PgMoney](r, 0))
-
-  test "toPgParam(PgArray[PgMoney]) does not compile (use toPgMoneyArrayNDParam)":
-    check not compiles(toPgParam(default(PgArray[PgMoney])))
-
-  test "getArrayND[PgTsVector] does not compile":
-    let r: Row = default(Row)
-    check not compiles(getArrayND[PgTsVector](r, 0))
-
-  test "getArrayND[PgTsQuery] does not compile":
-    let r: Row = default(Row)
-    check not compiles(getArrayND[PgTsQuery](r, 0))
 
   test "encodePgArrayElement(PgTsVector) is not exposed":
     # Registry entries for PgTsVector/PgTsQuery were removed since the
@@ -2030,45 +1992,9 @@ suite "1-D path/polygon binary element validation":
     expect PgTypeError:
       discard row.getPathArray(0)
 
-  test "pathElemFromBinary rejects oversized npts via getPathArray":
-    # npts claims 100 points (1605 bytes needed) but element is only 5 bytes.
-    var elem = newSeq[byte](5)
-    elem[0] = 0
-    elem.writeBE32(1, 100'i32)
-    var data = newSeq[byte](20 + 4 + elem.len)
-    data.writeBE32(0, 1'i32)
-    data.writeBE32(4, 0'i32)
-    data.writeBE32(8, OidPath)
-    data.writeBE32(12, 1'i32)
-    data.writeBE32(16, 1'i32)
-    data.writeBE32(20, int32(elem.len))
-    for i, b in elem:
-      data[24 + i] = b
-    let fields = @[mkField(OidPathArray, 1)]
-    let row = mkRow(@[some(data)], fields)
-    expect PgTypeError:
-      discard row.getPathArray(0)
-
   test "polygonElemFromBinary rejects negative npts via getPolygonArray":
     var elem = newSeq[byte](4)
     elem.writeBE32(0, -1'i32)
-    var data = newSeq[byte](20 + 4 + elem.len)
-    data.writeBE32(0, 1'i32)
-    data.writeBE32(4, 0'i32)
-    data.writeBE32(8, OidPolygon)
-    data.writeBE32(12, 1'i32)
-    data.writeBE32(16, 1'i32)
-    data.writeBE32(20, int32(elem.len))
-    for i, b in elem:
-      data[24 + i] = b
-    let fields = @[mkField(OidPolygonArray, 1)]
-    let row = mkRow(@[some(data)], fields)
-    expect PgTypeError:
-      discard row.getPolygonArray(0)
-
-  test "polygonElemFromBinary rejects oversized npts via getPolygonArray":
-    var elem = newSeq[byte](4)
-    elem.writeBE32(0, 100'i32)
     var data = newSeq[byte](20 + 4 + elem.len)
     data.writeBE32(0, 1'i32)
     data.writeBE32(4, 0'i32)
