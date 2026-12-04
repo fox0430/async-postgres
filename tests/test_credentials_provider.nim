@@ -53,12 +53,6 @@ proc providerConfig(port: int, provider: CredentialsProvider): ConnConfig =
     credentialsProvider: provider,
   )
 
-proc closedPort(): Future[int] {.async.} =
-  ## A port nothing listens on: a dial to it is refused at once.
-  let ms = startMockServer()
-  result = ms.port
-  await closeServer(ms)
-
 proc startupUser(client: MockClient): Future[string] {.async.} =
   ## The `user` of the client's StartupMessage.
   let lenBuf = await readN(client, 4)
@@ -68,13 +62,6 @@ proc startupUser(client: MockClient): Future[string] {.async.} =
   for i in countup(0, fields.len - 2, 2):
     if fields[i] == "user":
       return fields[i + 1]
-
-proc connectError(cfg: ConnConfig): Future[ref PgConnectionError] {.async.} =
-  try:
-    let conn = await connect(cfg)
-    await conn.close()
-  except PgConnectionError as e:
-    return e
 
 suite "makeCredentialsProvider":
   test "inside an async proc, the body ends with the credentials":

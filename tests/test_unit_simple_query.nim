@@ -14,11 +14,6 @@ import mock_pg_server
 
 privateAccess(PgConnection)
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1", port: port, user: "test", database: "test", sslMode: sslDisable
-  )
-
 suite "simple_query: quoting":
   test "quoteIdentifier doubles embedded quotes":
     check quoteIdentifier("abc") == "\"abc\""

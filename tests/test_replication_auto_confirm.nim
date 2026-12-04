@@ -19,11 +19,6 @@ when hasChronos:
   import ../async_postgres/pg_connection/simple_query
   import ../async_postgres/pg_errors
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1", port: port, user: "test", database: "test", sslMode: sslDisable
-  )
-
 const
   startPos = 0x1000'i64
   pubOptions = @{"publication_names": "p1"}

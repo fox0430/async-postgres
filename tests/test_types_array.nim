@@ -285,35 +285,36 @@ suite "parseTextArray":
   test "error messages carry len and pos":
     # `pos` is a 0-based offset into the literal the caller passed in, so it
     # can be pointed at directly.
-    proc msgOf(s: string): string =
+    proc arrayMsg(s: string): string =
       result = ""
       try:
         discard parseTextArray(s)
       except PgTypeError as e:
         result = e.msg
 
-    check msgOf("{\"abc}") == "array: unterminated quoted element (len=6, pos=1)"
-    check msgOf("{\"ok\",\"abc}") == "array: unterminated quoted element (len=11, pos=6)"
-    check msgOf("{\"ab\"cd}") ==
+    check arrayMsg("{\"abc}") == "array: unterminated quoted element (len=6, pos=1)"
+    check arrayMsg("{\"ok\",\"abc}") ==
+      "array: unterminated quoted element (len=11, pos=6)"
+    check arrayMsg("{\"ab\"cd}") ==
       "array: unexpected byte after quoted element (len=8, pos=5)"
-    check msgOf("{a\"b,c}") ==
+    check arrayMsg("{a\"b,c}") ==
       "array: unexpected byte in unquoted element (len=7, pos=2)"
-    check msgOf("{a,b,}") == "array: trailing comma (len=6, pos=4)"
+    check arrayMsg("{a,b,}") == "array: trailing comma (len=6, pos=4)"
     # Offsets stay relative to the whole literal after a bounds prefix.
-    check msgOf("[0:1]={a\"b,c}") ==
+    check arrayMsg("[0:1]={a\"b,c}") ==
       "array: unexpected byte in unquoted element (len=13, pos=8)"
-    check msgOf("[0:1]=(a,b)") == "Invalid array literal (len=11, pos=6)"
-    check msgOf("") == "Invalid array literal (len=0, pos=0)"
-    check msgOf("[0:1]=") == "Invalid array literal (len=6, pos=5)"
-    check msgOf("[0:1]") == "array: bounds without '=' (len=5, pos=4)"
-    check msgOf("[0:1]x{a,b}") == "array: bounds without '=' (len=11, pos=5)"
-    check msgOf("[-2147483648:2147483647]={a}") ==
+    check arrayMsg("[0:1]=(a,b)") == "Invalid array literal (len=11, pos=6)"
+    check arrayMsg("") == "Invalid array literal (len=0, pos=0)"
+    check arrayMsg("[0:1]=") == "Invalid array literal (len=6, pos=5)"
+    check arrayMsg("[0:1]") == "array: bounds without '=' (len=5, pos=4)"
+    check arrayMsg("[0:1]x{a,b}") == "array: bounds without '=' (len=11, pos=5)"
+    check arrayMsg("[-2147483648:2147483647]={a}") ==
       "array: bounds do not match the element count (len=28, pos=0)"
-    check msgOf("[x:1]={a,b}") == "array: malformed bounds (len=11, pos=1)"
-    check msgOf("[0:x]={a}") == "array: malformed bounds (len=9, pos=3)"
-    check msgOf("[01]={a,b}") == "array: malformed bounds (len=10, pos=3)"
-    check msgOf("[2:1]={}") == "array: upper bound below lower (len=8, pos=3)"
-    check msgOf("[0:5]={a,b}") ==
+    check arrayMsg("[x:1]={a,b}") == "array: malformed bounds (len=11, pos=1)"
+    check arrayMsg("[0:x]={a}") == "array: malformed bounds (len=9, pos=3)"
+    check arrayMsg("[01]={a,b}") == "array: malformed bounds (len=10, pos=3)"
+    check arrayMsg("[2:1]={}") == "array: upper bound below lower (len=8, pos=3)"
+    check arrayMsg("[0:5]={a,b}") ==
       "array: bounds do not match the element count (len=11, pos=0)"
 
   test "a bounds prefix is checked and dropped":
@@ -2164,15 +2165,6 @@ suite "array element errors carry the column number":
   # accessor must match so a multi-column fetch can tell which column failed.
   # These pin the paths that go through `genArrayDecoder*` and the ones with
   # hand-written element loops (money, box, N-D, enum).
-  template msgOf(body: untyped): string =
-    block:
-      var msg = ""
-      try:
-        discard body
-      except PgTypeError as e:
-        msg = e.msg
-      msg
-
   let badInt4Cell = encodeBinaryArray(OidInt4, @[toBytes("\x00\x01")])
   let badInt4Row = mkRow(@[some(badInt4Cell)], @[mkField(OidInt4Array, 1)])
 

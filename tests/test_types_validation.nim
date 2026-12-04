@@ -1985,15 +1985,6 @@ suite "scalar payload errors carry the column number":
   # Scalar accessors must name the failing column on both formats, including
   # the ones that delegate to a shared decoder (uuid, interval, inet, macaddr,
   # tsvector, tsquery, hstore, json) and the geometry length checks.
-  template msgOf(body: untyped): string =
-    block:
-      var msg = ""
-      try:
-        discard body
-      except PgTypeError as e:
-        msg = e.msg
-      msg
-
   proc binRow(oid: int32, len: int): Row =
     mkRow(@[some(newSeq[byte](len))], @[mkField(oid, 1'i16)])
 
@@ -2098,15 +2089,6 @@ suite "scalar payload errors carry the column number":
       "Column 0 is NULL"
 
 suite "accessor NULL and shape guards":
-  template msgOf(body: untyped): string =
-    block:
-      var msg = ""
-      try:
-        discard body
-      except PgTypeError as e:
-        msg = e.msg
-      msg
-
   proc binBytes(oid: int32, data: seq[byte]): Row =
     mkRow(@[some(data)], @[mkField(oid, 1'i16)])
 

@@ -13,10 +13,12 @@ import ../async_postgres/[async_backend, pg_replication, pg_connection, pg_types
 import ../async_postgres/pg_connection/simple_query
 
 import e2e_common
+import e2e_pgoutput_common
 
 const
   ImmediateStreaming = "-c debug_logical_replication_streaming=immediate"
   SmallWorkMem = "-c logical_decoding_work_mem=64kB"
+  TableColumns = "id int PRIMARY KEY, v text"
 
 proc replConfig(startupOptions = ""): ConnConfig =
   result = plainConfig()
@@ -25,12 +27,6 @@ proc replConfig(startupOptions = ""): ConnConfig =
 
 proc streamOptions(pub: string): seq[(string, string)] =
   @{"proto_version": "2", "publication_names": pub, "streaming": "on"}
-
-proc exec(conn: PgConnection, sql: string) {.async.} =
-  discard await conn.simpleQuery(sql, seconds(10))
-
-proc insertedId(m: PgOutputMessage): int =
-  parseInt(m.insert.newTuple[0].toString())
 
 type TxnTracker = object
   ## Finds the transaction that inserted a given id, streamed or not.
@@ -99,27 +95,11 @@ proc idsIn(msgs: seq[PgOutputMessage], xid: int32): seq[int] =
     if m.kind == pomkInsert and m.streamXid == xid:
       result.add(m.insertedId)
 
-proc setupTable(writer: PgConnection, name: string) {.async.} =
-  await writer.exec("DROP PUBLICATION IF EXISTS " & name & "_pub")
-  await writer.exec("DROP TABLE IF EXISTS " & name)
-  await writer.exec("CREATE TABLE " & name & " (id int PRIMARY KEY, v text)")
-  await writer.exec("CREATE PUBLICATION " & name & "_pub FOR TABLE " & name)
-
-proc dropTable(writer: PgConnection, name: string) {.async.} =
-  await writer.exec("DROP PUBLICATION " & name & "_pub")
-  await writer.exec("DROP TABLE " & name)
-
-proc dropSlotIfExists(writer: PgConnection, slot: string) {.async.} =
-  await writer.exec(
-    "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots " &
-      "WHERE slot_name = '" & slot & "'"
-  )
-
 suite "E2E: pgoutput streaming":
   test "a streamed transaction arrives in blocks and its Stream Commit is confirmed":
     proc t() {.async.} =
       let writer = await connect(plainConfig())
-      await writer.setupTable("ps_t1")
+      await writer.setupTable("ps_t1", TableColumns)
       let repl = await connectReplication(replConfig(ImmediateStreaming))
       discard await repl.createReplicationSlot("ps_slot1", temporary = true)
       await writer.exec(
@@ -173,7 +153,7 @@ suite "E2E: pgoutput streaming":
   test "aborted transactions and subtransactions arrive as Stream Abort":
     proc t() {.async.} =
       let writer = await connect(plainConfig())
-      await writer.setupTable("ps_t2")
+      await writer.setupTable("ps_t2", TableColumns)
       let repl = await connectReplication(replConfig(ImmediateStreaming))
       discard await repl.createReplicationSlot("ps_slot2", temporary = true)
       await writer.exec(
@@ -214,7 +194,7 @@ suite "E2E: pgoutput streaming":
     proc t() {.async.} =
       let w1 = await connect(plainConfig())
       let w2 = await connect(plainConfig())
-      await w1.setupTable("ps_t3")
+      await w1.setupTable("ps_t3", TableColumns)
       let repl = await connectReplication(replConfig(ImmediateStreaming))
       discard await repl.createReplicationSlot("ps_slot3", temporary = true)
       await w1.exec("BEGIN")
@@ -252,7 +232,7 @@ proc resendAfterReconnect(
   const slot = "ps_resend_slot"
   let w1 = await connect(plainConfig())
   let w2 = await connect(plainConfig())
-  await w1.setupTable("ps_t4")
+  await w1.setupTable("ps_t4", TableColumns)
   await w1.dropSlotIfExists(slot)
   var repl1, repl2: PgConnection
   var dropped = false

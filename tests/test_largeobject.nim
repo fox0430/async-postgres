@@ -2,26 +2,9 @@ import std/[unittest]
 
 import ../async_postgres/[async_backend, pg_client, pg_largeobject]
 import ../async_postgres/pg_connection {.all.}
+from ../async_postgres/pg_types import toBytes
 
-const
-  PgHost = "127.0.0.1"
-  PgPort = 15432
-  PgUser = "test"
-  PgPassword = "test"
-  PgDatabase = "test"
-
-proc plainConfig(): ConnConfig =
-  ConnConfig(
-    host: PgHost,
-    port: PgPort,
-    user: PgUser,
-    password: PgPassword,
-    database: PgDatabase,
-    sslMode: sslDisable,
-  )
-
-proc toBytes(s: string): seq[byte] =
-  @(s.toOpenArrayByte(0, s.high))
+import e2e_common
 
 proc toString(b: seq[byte]): string =
   result = newString(b.len)

@@ -14,11 +14,6 @@ import ../async_postgres/pg_connection {.all.}
 
 import ./mock_pg_server
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1", port: port, user: "test", database: "test", sslMode: sslDisable
-  )
-
 proc readStartupMessage(client: MockClient): Future[seq[byte]] {.async.} =
   ## Same as drainStartupMessage but returns the body so tests can inspect
   ## the startup parameters.

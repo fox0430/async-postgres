@@ -42,11 +42,6 @@ when hasChronos:
     proc cpuSeconds(): float =
       cpuTime()
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1", port: port, user: "test", database: "test", sslMode: sslDisable
-  )
-
 proc sendUntilHeldUp(conn: PgConnection): Future[Future[void]] {.async.} =
   ## Queue 32 MiB frames until one is held up by the unread socket; return it.
   ## Winsock takes a whole send while its buffer has room, however large.

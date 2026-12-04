@@ -1,18 +1,15 @@
 import std/[unittest, options, tables, os, tempfiles]
 from std/times import dateTime, mJan, mFeb, utc, `==`
-from std/strutils import startsWith, contains, replace
+from std/strutils import startsWith, contains
 
 import ../async_postgres/[async_backend, pg_types, pg_client, pg_connection]
 
+import cert_fixtures
+import dsn_fixtures
 import e2e_common
 import ./clear_pg_env
 
 clearPgEnv()
-
-proc dsnQuote(s: string): string =
-  ## `s` as a quoted DSN value: a Windows path's backslashes would otherwise
-  ## be read as escapes.
-  "'" & s.replace("\\", "\\\\").replace("'", "\\'") & "'"
 
 template withProbeRole(role, rolePassword, setting: string, body: untyped) =
   ## Runs ``body`` with ``cfg`` logging in as ``role`` with ``rolePassword``,
@@ -397,7 +394,7 @@ suite "E2E: SSL Verification":
     discard loadCaCert() # generates the certificates if missing
     let had = existsEnv("SSL_CERT_FILE")
     let saved = getEnv("SSL_CERT_FILE")
-    putEnv("SSL_CERT_FILE", currentSourcePath().parentDir / "certs" / "ca.crt")
+    putEnv("SSL_CERT_FILE", CertDir / "ca.crt")
     defer:
       if had:
         putEnv("SSL_CERT_FILE", saved)

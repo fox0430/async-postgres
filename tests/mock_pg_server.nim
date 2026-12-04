@@ -12,10 +12,11 @@
 
 import std/heapqueue
 
-import ../async_postgres/[async_backend, pg_protocol]
+import ../async_postgres/[async_backend, pg_connection, pg_errors, pg_protocol]
 
 when hasAsyncDispatch:
   from std/monotimes import getMonoTime, ticks
+  from std/os import sleep
 
 proc farTimerCount*(): int =
   ## Timers queued on the event loop and due over a day out, including
@@ -39,6 +40,12 @@ proc holdTimer*(): Future[void] =
   ## drops a cleared timer only from the head of the queue, so one due later
   ## stays queued behind this; without it, `farTimerCount` misses that leak.
   sleepAsync(seconds(60))
+
+when hasAsyncDispatch:
+  proc blockPast*(deadline: Moment) =
+    ## Block the event loop until `deadline` has passed, so every timer due by
+    ## then fires in the next poll, in deadline order.
+    sleep(max(0, toMilliseconds(deadline - Moment.now())) + 50)
 
 when hasAsyncDispatch:
   import std/asyncnet
@@ -552,6 +559,13 @@ proc drainFrontendMessage*(
   if msgLen > 4:
     result.body = await readN(client, msgLen - 4)
 
+proc drainOneExtended*(client: MockClient) {.async.} =
+  ## Read frontend messages through the next Sync.
+  while true:
+    let (t, _) = await drainFrontendMessage(client)
+    if t == 'S':
+      break
+
 proc closedByPeer*(client: MockClient, timeout = seconds(2)): Future[bool] {.async.} =
   ## Whether the client's side closes the socket within `timeout` of the last
   ## byte; anything it sends first (a Terminate) is read past. A reset counts:
@@ -639,3 +653,29 @@ proc acceptAndReady*(
   await drainStartupMessage(client)
   await sendFullHandshake(client, pid, secretKey, params)
   client
+
+# Client side
+
+proc mockConfig*(port: int, password = ""): ConnConfig =
+  ConnConfig(
+    host: "127.0.0.1",
+    port: port,
+    user: "test",
+    database: "test",
+    password: password,
+    sslMode: sslDisable,
+  )
+
+proc closedPort*(): Future[int] {.async.} =
+  ## A port nothing listens on: a dial to it is refused at once.
+  let ms = startMockServer()
+  result = ms.port
+  await closeServer(ms)
+
+proc connectError*(cfg: ConnConfig): Future[ref PgConnectionError] {.async.} =
+  ## The error `connect(cfg)` raises, nil if it connects.
+  try:
+    let conn = await connect(cfg)
+    await conn.close()
+  except PgConnectionError as e:
+    return e

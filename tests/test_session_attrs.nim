@@ -18,14 +18,8 @@ from ../async_postgres/pg_connection/types import isUtcZoneName
 import mock_pg_server
 
 proc mockConfig(port: int, attrs: TargetSessionAttrs): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1",
-    port: port,
-    user: "test",
-    database: "test",
-    sslMode: sslDisable,
-    targetSessionAttrs: attrs,
-  )
+  result = mockConfig(port)
+  result.targetSessionAttrs = attrs
 
 proc buildSingleRowResult(colName, value, tag: string): seq[byte] =
   ## RowDescription + DataRow + CommandComplete + ReadyForQuery in one shot.

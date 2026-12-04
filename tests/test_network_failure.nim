@@ -40,16 +40,6 @@ when defined(posix):
 
 import ./mock_pg_server
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1",
-    port: port,
-    user: "test",
-    database: "test",
-    password: "pencil",
-    sslMode: sslDisable,
-  )
-
 proc keyedConn(port: int, config: ConnConfig): PgConnection =
   ## A connection holding a cancel key, as one past startup does.
   result = newPgConnection("127.0.0.1", port, config)
@@ -652,8 +642,8 @@ suite "Per-address connectTimeout":
     check isTransientError(err)
 
   test "a server's refusal skips the host's other addresses":
-    # They lead to the same server: the password is not sent again, nor the
-    # refusal summed up with a refused dial into a transient failure.
+    # They lead to the same server: they are not dialed, nor is the refusal
+    # summed up with a refused dial into a transient failure.
     proc testBody(timeout: Duration): Future[ref CatchableError] {.async.} =
       let refusing = startMockServer()
       let gone = startMockServer()
@@ -1232,7 +1222,7 @@ proc connectRefusal(
 
   let serverFut = serverHandler()
   try:
-    var cfg = mockConfig(ms.port)
+    var cfg = mockConfig(ms.port, password = "pencil")
     cfg.tracer = tracer
     let conn = await connect(cfg)
     if conn.state != csReady:
@@ -1279,7 +1269,7 @@ suite "SCRAM mutual-auth enforcement":
   test "accepts a valid SASLFinal server signature":
     proc server(st: MockClient) {.async.} =
       let (cfb, sf, cf) = await driveScramUntilClientFinal(st)
-      # mockConfig sets password "pencil"; both sides must use the same.
+      # connectRefusal connects with password "pencil".
       await sendBytes(st, buildAuthSASLFinal(serverSignatureFor("pencil", cfb, sf, cf)))
       await sendBytes(st, buildAuthOk())
       await sendBytes(st, buildBackendKeyData(1, 2))

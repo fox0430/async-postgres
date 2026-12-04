@@ -6,8 +6,6 @@ import cert_fixtures
 import ../async_postgres/[async_backend, pg_connection, pg_errors]
 import mock_pg_server
 
-const CertDir = currentSourcePath().parentDir / "certs"
-
 type ProbeResult = tuple[raised: bool, msg: string]
 
 proc testConfig(port: int, mode: SslMode, sslNegotiation = sslnPostgres): ConnConfig =
@@ -20,11 +18,6 @@ proc testConfig(port: int, mode: SslMode, sslNegotiation = sslnPostgres): ConnCo
     sslNegotiation: sslNegotiation,
     connectTimeout: milliseconds(5000),
   )
-
-proc readCert(name: string): string =
-  doAssert ensureTestCerts(),
-    "test certificates missing; install openssl and run `bash tests/gen_certs.sh`"
-  readFile(CertDir / name)
 
 proc startSslProbe(ms: MockServer, closeAfterReply: bool) =
   ## Accept one connection, answer the SSLRequest probe with 'S' (TLS

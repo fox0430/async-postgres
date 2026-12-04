@@ -29,11 +29,6 @@ import mock_pg_server
 import std/importutils
 privateAccess(PgConnection)
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1", port: port, user: "test", database: "test", sslMode: sslDisable
-  )
-
 suite "fillRecvBuf invariants":
   test "EOF rewinds recvBuf and sets csClosed":
     var raised = false

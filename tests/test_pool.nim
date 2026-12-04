@@ -13,6 +13,7 @@ import ../async_postgres/pg_client/pipeline {.all.}
 import ../async_postgres/pg_client/[core, query, exec, direct, cursor]
 
 import mock_pg_server
+import pool_fixtures
 
 when hasChronos:
   var testTracerCloseCnt {.global.}: int
@@ -24,50 +25,6 @@ privateAccess(Waiter)
 privateAccess(PendingPoolOp)
 privateAccess(Pipeline)
 privateAccess(PipelineOp)
-
-proc mockConn(state: PgConnState = csReady, pool: PgPool = nil): PgConnection =
-  result = PgConnection(
-    recvBuf: @[],
-    state: state,
-    txStatus: tsIdle,
-    serverParams: initTable[string, string](),
-    createdAt: Moment.now(),
-    ownerPool: pool,
-  )
-
-proc makePool(minSize: int = 0, maxSize: int = 5): PgPool =
-  PgPool(
-    config: PoolConfig(
-      connConfig: ConnConfig(host: "localhost", port: 5432),
-      minSize: minSize,
-      maxSize: maxSize,
-      maxWaiters: -1,
-      maintenanceInterval: seconds(30),
-      # Session resets have a suite of their own.
-      resetQuery: "",
-    ),
-    idle: initDeque[PooledConn](),
-    active: 0,
-    waiters: initDeque[Waiter](),
-    waiterCount: 0,
-    closed: false,
-  )
-
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1", port: port, user: "test", database: "test", sslMode: sslDisable
-  )
-
-proc toPooled(conn: PgConnection): PooledConn =
-  PooledConn(conn: conn, lastUsedAt: Moment.now())
-
-when hasAsyncDispatch:
-  from std/os import sleep
-
-  proc blockPast(deadline: Moment) =
-    ## Block the event loop until `deadline` has passed, so every timer due by
-    ## then fires in the next poll, in deadline order.
-    sleep(max(0, toMilliseconds(deadline - Moment.now())) + 50)
 
 proc release(pool: PgPool, conn: PgConnection) =
   ## Test-only shim that wires `ownerPool` on throw-away mock connections and

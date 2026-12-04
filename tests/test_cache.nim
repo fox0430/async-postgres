@@ -3,21 +3,16 @@
 
 import std/[unittest, tables, strutils, importutils, lists]
 
-import ../async_postgres/[async_backend, pg_errors, pg_protocol, pg_types]
+import ../async_postgres/[pg_errors, pg_protocol, pg_types]
 import ../async_postgres/pg_connection/types {.all.}
 import ../async_postgres/pg_client/core
+from pool_fixtures import nil
 
 privateAccess(PgConnection)
 
 proc mockConn(capacity: int = 2): PgConnection =
-  PgConnection(
-    recvBuf: @[],
-    state: csReady,
-    txStatus: tsIdle,
-    serverParams: initTable[string, string](),
-    createdAt: Moment.now(),
-    stmtCacheCapacity: capacity,
-  )
+  result = pool_fixtures.mockConn()
+  result.stmtCacheCapacity = capacity
 
 proc cached(name: string, fields: seq[FieldDescription] = @[]): CachedStmt =
   CachedStmt(name: name, fields: fields)

@@ -9,16 +9,11 @@ import std/unittest
 import ../async_postgres/async_backend
 
 when hasChronos:
-  import std/[os, strutils]
+  import std/strutils
   import ../async_postgres/pg_bearssl
   import ../async_postgres/pg_errors
   import chronos/streams/tlsstream
   import cert_fixtures
-
-  proc caPem(): string =
-    doAssert ensureTestCerts(),
-      "test certificates missing; install openssl and run `bash tests/gen_certs.sh`"
-    readFile(currentSourcePath().parentDir / "certs" / "ca.crt")
 
   proc certBlock(body: string): string =
     "-----BEGIN CERTIFICATE-----\n" & body & "\n-----END CERTIFICATE-----\n"
@@ -54,7 +49,7 @@ when hasChronos:
 
     test "whitespace inside a body line is skipped":
       # BearSSL's decoder, used before, skipped it too.
-      let lines = caPem().splitLines
+      let lines = readCert("ca.crt").splitLines
       var spaced: seq[string]
       for i, line in lines:
         spaced.add(
@@ -64,7 +59,7 @@ when hasChronos:
             line
         )
       check parseTrustAnchors(spaced.join("\n")).backing.len ==
-        parseTrustAnchors(caPem()).backing.len
+        parseTrustAnchors(readCert("ca.crt")).backing.len
 
   suite "pg_bearssl: trust anchor errors name the source":
     test "a source replaces the generic wording":

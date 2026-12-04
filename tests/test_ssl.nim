@@ -1,8 +1,7 @@
 import std/[unittest, strutils, os, base64]
 
 import cert_fixtures
-from mock_pg_server import
-  buildPreV3Error, buildAuthCleartextPassword, buildAuthMD5Password, sendSegmentsNow
+import mock_pg_server
 import ../async_postgres/[async_backend, pg_bytes, pg_protocol]
 from ../async_postgres/pg_auth import computeTlsServerEndpoint
 
@@ -33,119 +32,18 @@ when hasChronos:
   import bearssl/abi/bearssl_ssl as bssl
   import bearssl/[ec, x509]
 
-proc testCaCert(): string =
-  doAssert ensureTestCerts(),
-    "test certificates missing; install openssl and run `bash tests/gen_certs.sh`"
-  readFile(currentSourcePath().parentDir / "certs" / "ca.crt")
-
 when hasAsyncDispatch:
   import std/asyncnet
   when defined(ssl):
     import std/[dynlib, net, openssl]
 
-proc buildBackendMsg(msgType: char, body: seq[byte]): seq[byte] =
-  result = @[byte(msgType)]
-  result.addInt32(int32(4 + body.len))
-  result.add(body)
-
-when hasChronos:
-  type
-    MockServer = object
-      server: StreamServer
-      port: int
-
-    MockClient = StreamTransport
-
-  proc startMockServer(): MockServer =
-    let server = createStreamServer(initTAddress("127.0.0.1", 0))
-    MockServer(server: server, port: int(server.localAddress().port))
-
-  proc accept(ms: MockServer): Future[MockClient] =
-    ms.server.accept()
-
-  proc closeServer(ms: MockServer) {.async.} =
-    await ms.server.closeWait()
-
-  proc closeClient(client: MockClient) {.async.} =
-    await client.closeWait()
-
-  proc readN(client: MockClient, n: int): Future[seq[byte]] {.async.} =
-    result = newSeq[byte](n)
-    var offset = 0
-    while offset < n:
-      let bytesRead = await client.readOnce(addr result[offset], n - offset)
-      if bytesRead == 0:
-        raise newException(CatchableError, "Connection closed prematurely")
-      offset += bytesRead
-
-  proc sendBytes(client: MockClient, data: seq[byte]) {.async.} =
-    discard await client.write(data)
-
-elif hasAsyncDispatch:
-  type
-    MockServer = object
-      socket: AsyncSocket
-      port: int
-
-    MockClient = AsyncSocket
-
-  proc startMockServer(): MockServer =
-    let sock = newAsyncSocket(buffered = false)
-    sock.setSockOpt(OptReuseAddr, true)
-    sock.bindAddr(Port(0))
-    let port = int(sock.getLocalAddr()[1])
-    sock.listen()
-    MockServer(socket: sock, port: port)
-
-  proc accept(ms: MockServer): Future[MockClient] =
-    ms.socket.accept()
-
-  proc closeServer(ms: MockServer) {.async.} =
-    ms.socket.close()
-
-  proc closeClient(client: MockClient) {.async.} =
-    client.close()
-
-  proc readN(client: MockClient, n: int): Future[seq[byte]] {.async.} =
-    result = newSeq[byte](n)
-    var offset = 0
-    while offset < n:
-      let data = await client.recv(n - offset)
-      if data.len == 0:
-        raise newException(CatchableError, "Connection closed prematurely")
-      copyMem(addr result[offset], addr data[0], data.len)
-      offset += data.len
-
-  proc sendBytes(client: MockClient, data: seq[byte]) {.async.} =
-    if data.len > 0:
-      var str = newString(data.len)
-      copyMem(addr str[0], addr data[0], data.len)
-      await client.send(str)
-
-proc drainStartupMessage(client: MockClient): Future[void] {.async.} =
-  let lenBuf = await readN(client, 4)
-  let msgLen = decodeInt32(lenBuf, 0)
-  if msgLen > 4:
-    discard await readN(client, msgLen - 4)
-
 proc sendAuthOkAndReady(client: MockClient): Future[void] {.async.} =
-  var resp: seq[byte]
-  resp.add(buildBackendMsg('R', @[0'u8, 0, 0, 0]))
-  resp.add(buildBackendMsg('Z', @[byte('I')]))
-  await sendBytes(client, resp)
-
-proc drainFrontendMessage(client: MockClient): Future[void] {.async.} =
-  ## Read a frontend message (type byte + int32 length + body).
-  discard await readN(client, 1) # message type
-  let lenBuf = await readN(client, 4)
-  let msgLen = decodeInt32(lenBuf, 0)
-  if msgLen > 4:
-    discard await readN(client, msgLen - 4)
+  await sendBytes(client, buildAuthOk() & buildReadyForQuery('I'))
 
 proc drainUntilClose(client: MockClient): Future[void] {.async.} =
   ## Drain the Terminate message sent by the client on close.
   try:
-    await drainFrontendMessage(client)
+    discard await drainFrontendMessage(client)
   except CatchableError:
     discard
 
@@ -222,7 +120,7 @@ suite "SSL negotiation - server rejects SSL":
           if mode == sslRequire:
             ""
           else:
-            testCaCert(),
+            readCert("ca.crt"),
       )
 
       try:
@@ -272,7 +170,7 @@ suite "SSL negotiation - server rejects SSL":
           user: "test",
           database: "test",
           sslMode: sslVerifyFull,
-          sslRootCert: testCaCert(),
+          sslRootCert: readCert("ca.crt"),
         )
 
         try:
@@ -680,7 +578,7 @@ suite "SSL negotiation - pre-TLS byte injection":
         sslMode: mode,
         sslRootCert:
           if mode in {sslVerifyCa, sslVerifyFull}:
-            testCaCert()
+            readCert("ca.crt")
           else:
             "",
       )
@@ -780,12 +678,12 @@ suite "SSL negotiation - verified sslmodes fail before I/O":
       user = "test",
       database = "test",
       sslMode = sslVerifyFull,
-      sslRootCert = testCaCert(),
+      sslRootCert = readCert("ca.crt"),
     )
     assigned.hostaddr = "127.0.0.1"
     var dsnAssigned = parseDsn("user=test dbname=test", environment = false)
     dsnAssigned.sslMode = sslVerifyFull
-    dsnAssigned.sslRootCert = testCaCert()
+    dsnAssigned.sslRootCert = readCert("ca.crt")
     dsnAssigned.hosts[0].hostaddr = "127.0.0.1"
     let cases = [
       (
@@ -795,7 +693,7 @@ suite "SSL negotiation - verified sslmodes fail before I/O":
           user = "test",
           database = "test",
           sslMode = sslVerifyFull,
-          sslRootCert = testCaCert(),
+          sslRootCert = readCert("ca.crt"),
         ),
         false,
       ),
@@ -809,7 +707,7 @@ suite "SSL negotiation - verified sslmodes fail before I/O":
           user: "test",
           database: "test",
           sslMode: sslVerifyFull,
-          sslRootCert: testCaCert(),
+          sslRootCert: readCert("ca.crt"),
         ),
         true,
       ),
@@ -1061,7 +959,7 @@ suite "connect hand-built ConnConfig numeric validation":
   # covered through `initConnConfig` above; the refused port makes a missed
   # check surface as a connect error.
   test "a rejected value is a config fault, not a connection failure":
-    proc connectError(config: ConnConfig): Future[ref PgError] {.async.} =
+    proc connectFailure(config: ConnConfig): Future[ref PgError] {.async.} =
       try:
         let conn = await connect(config)
         await conn.close()
@@ -1086,7 +984,7 @@ suite "connect hand-built ConnConfig numeric validation":
       ("negative keepAliveIdle", negativeIdle),
     ]:
       checkpoint label
-      let err = waitFor connectError(config)
+      let err = waitFor connectFailure(config)
       require err != nil
       check err of PgConfigError
 
@@ -2367,7 +2265,6 @@ when hasAsyncDispatch and defined(ssl):
       if not ensureTestCerts() or sslGetPeerCertificate == nil or x509Free == nil:
         skip()
       else:
-        let certDir = currentSourcePath().parentDir / "certs"
         var peerCertOk = false
         var serverGotAppByte = false
 
@@ -2383,8 +2280,8 @@ when hasAsyncDispatch and defined(ssl):
             try:
               let serverCtx = newContext(
                 verifyMode = CVerifyNone,
-                certFile = certDir / "server.crt",
-                keyFile = certDir / "server.key",
+                certFile = CertDir / "server.crt",
+                keyFile = CertDir / "server.key",
               )
               wrapConnectedSocket(serverCtx, s, handshakeAsServer)
               # asyncnet's sslLoop drives the server-side handshake inside recv,
@@ -2435,7 +2332,6 @@ when hasAsyncDispatch and defined(ssl):
         SslVerifyFailIfNoPeerCert = 0x02
         SslCtrlSetMaxProtoVersion = 124
         Tls12Version = 0x0303
-      let certDir = currentSourcePath().parentDir / "certs"
       let listener = newAsyncSocket(buffered = false)
       listener.setSockOpt(OptReuseAddr, true)
       listener.bindAddr(Port(0))
@@ -2451,8 +2347,8 @@ when hasAsyncDispatch and defined(ssl):
           else:
             let serverCtx = newContext(
               verifyMode = CVerifyNone,
-              certFile = certDir / "server.crt",
-              keyFile = certDir / "server.key",
+              certFile = CertDir / "server.crt",
+              keyFile = CertDir / "server.key",
             )
             if server == tsTls12NeedsClientCert:
               SSL_CTX_set_verify(
@@ -2472,7 +2368,7 @@ when hasAsyncDispatch and defined(ssl):
       let clientCtx = newContext(verifyMode = CVerifyNone)
       SSL_CTX_set_verify(clientCtx.context, SSL_VERIFY_PEER, nil)
       doAssert SSL_CTX_load_verify_locations(
-        clientCtx.context, cstring(certDir / caFile), nil
+        clientCtx.context, cstring(CertDir / caFile), nil
       ) == 1
       let c = newAsyncSocket(buffered = false)
       await c.connect("127.0.0.1", port)
@@ -2551,12 +2447,7 @@ when hasChronos:
       check conn.x509Capture.inner == newConn.x509Capture.inner
 
 when hasChronos:
-  proc readCertFile(name: string): string =
-    doAssert ensureTestCerts(),
-      "test certificates missing; install openssl and run `bash tests/gen_certs.sh`"
-    readFile(currentSourcePath().parentDir / "certs" / name)
-
-  proc legacyX509Cert(pem = testCaCert()): string =
+  proc legacyX509Cert(pem = readCert("ca.crt")): string =
     ## `pem` under OpenSSL's legacy "X509 CERTIFICATE" banner.
     pem.replace("BEGIN CERTIFICATE", "BEGIN X509 CERTIFICATE").replace(
       "END CERTIFICATE", "END X509 CERTIFICATE"
@@ -2611,13 +2502,13 @@ when hasChronos:
 
     test "empty CERTIFICATE block mixed with a valid CA yields the valid anchor":
       const emptyBlock = "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n"
-      let mixed = emptyBlock & testCaCert()
+      let mixed = emptyBlock & readCert("ca.crt")
       let parsed = parseTrustAnchors(mixed)
       check parsed.backing.len > 0
 
     test "valid CA followed by empty CERTIFICATE block yields the valid anchor":
       const emptyBlock = "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n"
-      let mixed = testCaCert() & emptyBlock
+      let mixed = readCert("ca.crt") & emptyBlock
       let parsed = parseTrustAnchors(mixed)
       check parsed.backing.len > 0
 
@@ -2629,27 +2520,26 @@ when hasChronos:
     test "loadCertificate accepts the legacy X509 CERTIFICATE label":
       let legacy = legacyX509Cert()
       check loadCertificate(legacy) != nil
-      check loadCertificate(testCaCert()) != nil
+      check loadCertificate(readCert("ca.crt")) != nil
 
     test "loadCertificate rejects a PEM with no certificate block":
       expect TLSStreamProtocolError:
-        discard loadCertificate(readCertFile("wrong_ca.key"))
+        discard loadCertificate(readCert("wrong_ca.key"))
 
     test "legacy-labelled sslcert passes client identity loading in connect":
-      let legacy = legacyX509Cert(readCertFile("wrong_ca.crt"))
-      let r = connectWithIdentity(legacy, readCertFile("wrong_ca.key"))
+      let legacy = legacyX509Cert(readCert("wrong_ca.crt"))
+      let r = connectWithIdentity(legacy, readCert("wrong_ca.key"))
       check r.raised
       check not r.configFault
 
     test "PKCS#1 sslkey passes client identity loading in connect":
-      let r = connectWithIdentity(
-        readCertFile("wrong_ca.crt"), readCertFile("wrong_ca.rsa.key")
-      )
+      let r =
+        connectWithIdentity(readCert("wrong_ca.crt"), readCert("wrong_ca.rsa.key"))
       check r.raised
       check not r.configFault
 
     test "TRUSTED CERTIFICATE is skipped as an anchor, not trusted without its settings":
-      let trusted = readCertFile("ca.trusted.crt")
+      let trusted = readCert("ca.trusted.crt")
       var msg = ""
       try:
         discard parseTrustAnchors(trusted)
@@ -2658,14 +2548,14 @@ when hasChronos:
       check "TRUSTED CERTIFICATE" in msg
       # Plain anchors next to it still load.
       privateAccess(TrustAnchorStore)
-      let mixed = parseTrustAnchors(testCaCert() & trusted)
+      let mixed = parseTrustAnchors(readCert("ca.crt") & trusted)
       check mixed.store.anchors.len == 1
 
     test "TRUSTED CERTIFICATE sslcert is loaded without its trust settings":
-      let trusted = readCertFile("ca.trusted.crt")
+      let trusted = readCert("ca.trusted.crt")
       privateAccess(TLSCertificate)
       let cert = loadCertificate(trusted)
-      let plain = loadCertificate(testCaCert())
+      let plain = loadCertificate(readCert("ca.crt"))
       check cert.certs.len == 1
       check cert.certs[0].dataLen == plain.certs[0].dataLen
 
@@ -2677,28 +2567,28 @@ when hasChronos:
         discard loadCertificate(pem)
 
     test "loadPrivateKey accepts PKCS#8, PKCS#1 and SEC1 banners":
-      check loadPrivateKey(readCertFile("wrong_ca.key")) != nil
-      check loadPrivateKey(readCertFile("wrong_ca.rsa.key")) != nil
-      check loadPrivateKey(readCertFile("ec.key")) != nil
+      check loadPrivateKey(readCert("wrong_ca.key")) != nil
+      check loadPrivateKey(readCert("wrong_ca.rsa.key")) != nil
+      check loadPrivateKey(readCert("ec.key")) != nil
 
     test "loadPrivateKey skips a leading EC PARAMETERS block":
       const params =
         "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n"
-      check loadPrivateKey(params & readCertFile("ec.key")) != nil
+      check loadPrivateKey(params & readCert("ec.key")) != nil
 
     test "loadCertificate re-encodes legacy blocks mixed with canonical ones":
       privateAccess(TLSCertificate)
-      let ca = loadCertificate(testCaCert())
-      let wrongCa = loadCertificate(readCertFile("wrong_ca.crt"))
+      let ca = loadCertificate(readCert("ca.crt"))
+      let wrongCa = loadCertificate(readCert("wrong_ca.crt"))
       let mixed =
-        loadCertificate(testCaCert() & legacyX509Cert(readCertFile("wrong_ca.crt")))
+        loadCertificate(readCert("ca.crt") & legacyX509Cert(readCert("wrong_ca.crt")))
       check mixed.certs.len == 2
       check mixed.certs[0].dataLen == ca.certs[0].dataLen
       check mixed.certs[1].dataLen == wrongCa.certs[0].dataLen
 
     test "loadPrivateKey skips an empty key block":
       const empty = "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----\n"
-      check loadPrivateKey(empty & readCertFile("wrong_ca.rsa.key")) != nil
+      check loadPrivateKey(empty & readCert("wrong_ca.rsa.key")) != nil
 
     const legacyEncryptedKey =
       "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n" &
@@ -2754,8 +2644,8 @@ when hasChronos:
       )
 
     test "loadPrivateKey reports passphrase-protected keys":
-      let plain = readCertFile("wrong_ca.rsa.key")
-      check EncryptedKeyMsg == loadKeyError(readCertFile("encrypted.key"))
+      let plain = readCert("wrong_ca.rsa.key")
+      check EncryptedKeyMsg == loadKeyError(readCert("encrypted.key"))
       check EncryptedKeyMsg == loadKeyError(pkcs8EncryptedKey)
       check EncryptedKeyMsg == loadKeyError(legacyEncryptedKey)
       # An encrypted block before any usable key aborts the load.
@@ -2768,12 +2658,12 @@ when hasChronos:
         )
 
     test "loadPrivateKey loads a plain key before encrypted blocks":
-      let plain = readCertFile("wrong_ca.rsa.key")
+      let plain = readCert("wrong_ca.rsa.key")
       check loadPrivateKey(plain & legacyEncryptedKey) != nil
       check loadPrivateKey(plain & pkcs8EncryptedKey) != nil
 
     test "key blocks BearSSL cannot read are skipped, encrypted or not":
-      let plain = readCertFile("wrong_ca.rsa.key")
+      let plain = readCert("wrong_ca.rsa.key")
       const brokenDsa = "-----BEGIN DSA PRIVATE KEY-----\nAAAA\n"
       check loadPrivateKey(dsa & plain) != nil
       check loadPrivateKey(openssh & plain) != nil
@@ -2793,9 +2683,9 @@ when hasChronos:
       # The first unsupported banner is named.
       check unsupportedDsa == loadKeyError(dsa & openssh)
       # A readable key still wins.
-      check loadPrivateKey(dsa & readCertFile("wrong_ca.rsa.key")) != nil
+      check loadPrivateKey(dsa & readCert("wrong_ca.rsa.key")) != nil
       # Certificates and empty supported blocks keep the plain miss.
-      check "Could not find private key" == loadKeyError(testCaCert())
+      check "Could not find private key" == loadKeyError(readCert("ca.crt"))
       check "Could not find private key" ==
         loadKeyError("-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----\n")
 
@@ -2807,14 +2697,14 @@ when hasChronos:
       # The first unreadable block is named, whichever kind it is.
       check unsupportedEd25519 == loadKeyError(ed25519 & dsa)
       # Also when a later broken block ends the scan.
-      let truncated = readCertFile("wrong_ca.rsa.key")
+      let truncated = readCert("wrong_ca.rsa.key")
       check unsupportedEd25519 ==
         loadKeyError(ed25519 & truncated[0 ..< truncated.find("-----END")])
       # An encrypted key may only need its passphrase removed: that is the
       # advice, not converting it to RSA or EC.
       check EncryptedKeyMsg == loadKeyError(ed25519 & legacyEncryptedKey)
       # A readable key after it still wins.
-      check loadPrivateKey(ed25519 & readCertFile("wrong_ca.rsa.key")) != nil
+      check loadPrivateKey(ed25519 & readCert("wrong_ca.rsa.key")) != nil
 
       check "Unsupported private key algorithm OID 1.2.3.200 in PRIVATE KEY block; " &
         "only RSA and EC keys are supported" ==
@@ -2844,7 +2734,7 @@ when hasChronos:
       check "Unsupported" notin
         loadKeyError(pkcs8Pem(derTlv(0x06, ecOid) & derTlv(0x06, p256)))
       # A readable key after it still wins.
-      check loadPrivateKey(sec1 & readCertFile("wrong_ca.rsa.key")) != nil
+      check loadPrivateKey(sec1 & readCert("wrong_ca.rsa.key")) != nil
 
     test "EC keys with explicit curve parameters are named":
       # `openssl ecparam -param_enc explicit`; BearSSL reads named curves only.
@@ -2857,8 +2747,7 @@ when hasChronos:
       # Parameters that are neither an OID nor a SEQUENCE are left to BearSSL.
       check "Unsupported" notin
         loadKeyError(pkcs8Pem(derTlv(0x06, ecOid) & @[0x05'u8, 0x00]))
-      check loadPrivateKey(sec1Pem(explicitCurve) & readCertFile("wrong_ca.rsa.key")) !=
-        nil
+      check loadPrivateKey(sec1Pem(explicitCurve) & readCert("wrong_ca.rsa.key")) != nil
 
     test "a malformed unsupported block is reported as malformed":
       for pem in [
@@ -2920,7 +2809,7 @@ when hasChronos:
       check "Invalid PEM encoding" in msg
 
     test "structurally broken blocks are reported, not skipped":
-      let cert = testCaCert()
+      let cert = readCert("ca.crt")
       let truncated = cert[0 ..< cert.find("-----END")]
       let mismatched =
         cert.replace("-----END CERTIFICATE-----", "-----END PRIVATE KEY-----")
@@ -2933,7 +2822,7 @@ when hasChronos:
           discard parseTrustAnchors(pem)
 
     test "base64 that BearSSL would reject is not decoded leniently":
-      let lines = testCaCert().splitLines
+      let lines = readCert("ca.crt").splitLines
       var mangled = lines
       mangled[1] = mangled[1][0 ..< ^2] & "-_"
       var truncated = lines
@@ -2950,18 +2839,19 @@ when hasChronos:
 
     test "banners are matched case-sensitively, as by OpenSSL":
       expect TLSStreamProtocolError:
-        discard loadCertificate(testCaCert().replace("CERTIFICATE", "certificate"))
+        discard
+          loadCertificate(readCert("ca.crt").replace("CERTIFICATE", "certificate"))
 
     test "text around PEM blocks is ignored":
-      let key = readCertFile("wrong_ca.rsa.key")
+      let key = readCert("wrong_ca.rsa.key")
       check loadPrivateKey(key & "\n") != nil
       check loadPrivateKey("# comment\n" & key & "# trailing note\n") != nil
-      check loadCertificate(testCaCert() & "\n# note\n") != nil
-      check parseTrustAnchors(testCaCert() & "\n# note\n").backing.len > 0
+      check loadCertificate(readCert("ca.crt") & "\n# note\n") != nil
+      check parseTrustAnchors(readCert("ca.crt") & "\n# note\n").backing.len > 0
 
     test "loadPrivateKey rejects a PEM with no key block":
       expect TLSStreamProtocolError:
-        discard loadPrivateKey(testCaCert())
+        discard loadPrivateKey(readCert("ca.crt"))
 
     test "a PEM with no anchor is a config fault, not a connection failure":
       # `PgConnectionError` is the reconnect-worthy family; a PEM that can never
@@ -3059,7 +2949,7 @@ when hasChronos:
       # BearSSL keeps these pointers; they must not point into the decoder.
       check anchor.dn.data == addr parsed.backing[^2][0]
       check anchor.pkey.key.ec.q == addr parsed.backing[^1][0]
-      let mixed = parseTrustAnchors(testCaCert() & ecCaCert)
+      let mixed = parseTrustAnchors(readCert("ca.crt") & ecCaCert)
       check mixed.store.anchors.len == 2
       check mixed.store.anchors[0].pkey.keyType == byte(KEYTYPE_RSA)
       check mixed.store.anchors[1].pkey.keyType == byte(KEYTYPE_EC)
@@ -3068,7 +2958,7 @@ when hasChronos:
       privateAccess(TrustAnchorStore)
       expect PgConfigError:
         discard parseTrustAnchors(ed25519CaCert)
-      let mixed = parseTrustAnchors(ed25519CaCert & testCaCert())
+      let mixed = parseTrustAnchors(ed25519CaCert & readCert("ca.crt"))
       check mixed.store.anchors.len == 1
       check mixed.store.anchors[0].pkey.keyType == byte(KEYTYPE_RSA)
 
@@ -3078,7 +2968,7 @@ when hasChronos:
       for pem in [emptyEcPointCert, zeroRsaModulusCert]:
         expect PgConfigError:
           discard parseTrustAnchors(pem)
-        let mixed = parseTrustAnchors(pem & testCaCert())
+        let mixed = parseTrustAnchors(pem & readCert("ca.crt"))
         check mixed.store.anchors.len == 1
         check mixed.store.anchors[0].pkey.key.rsa.nlen > 0
 
@@ -3086,10 +2976,11 @@ when hasChronos:
       # BearSSL lets only X509_TA_CA anchors sign other certificates.
       privateAccess(TrustAnchorStore)
       # gen_certs.sh gives server.crt a SAN extension only.
-      let leaf = parseTrustAnchors(readCertFile("server.crt"))
+      let leaf = parseTrustAnchors(readCert("server.crt"))
       check leaf.store.anchors.len == 1
       check leaf.store.anchors[0].flags == 0
-      check parseTrustAnchors(testCaCert()).store.anchors[0].flags == cuint(X509_TA_CA)
+      check parseTrustAnchors(readCert("ca.crt")).store.anchors[0].flags ==
+        cuint(X509_TA_CA)
 
   suite "cdecl callback len guards":
     test "appendDnCallback appends normal-size chunks":
@@ -3334,7 +3225,7 @@ JeOmWtVZvOCrgXRtH9DmA+/cbA==
           user: "test",
           database: "test",
           sslMode: sslVerifyCa,
-          sslRootCert: testCaCert(),
+          sslRootCert: readCert("ca.crt"),
         )
         try:
           let conn = await connect(config)
@@ -3347,8 +3238,7 @@ JeOmWtVZvOCrgXRtH9DmA+/cbA==
 
       # chronos's own PEM parsing rejects the CRLF a Windows openssl writes.
       waitFor testBody(
-        loadPrivateKey(readCertFile("server.key")),
-        loadCertificate(readCertFile("server.crt")),
+        loadPrivateKey(readCert("server.key")), loadCertificate(readCert("server.crt"))
       )
       check sslEnabled
       check certDerLen > 0
@@ -3369,7 +3259,9 @@ suite "sslrootcert=system config validation":
       "weak sslmode \"prefer\" may not be used with sslrootcert=system (use \"verify-full\")"
     expect PgConfigError:
       discard initConnConfig(
-        sslMode = sslVerifyFull, sslRootCertSystem = true, sslRootCert = testCaCert()
+        sslMode = sslVerifyFull,
+        sslRootCertSystem = true,
+        sslRootCert = readCert("ca.crt"),
       )
 
   test "a hand-built config with a weak sslmode fails before I/O":
@@ -3389,8 +3281,6 @@ suite "sslrootcert=system config validation":
       check err of PgConfigError
       check "sslrootcert=system" in err.msg
       check not sslRequestSeen
-
-const certDir = currentSourcePath().parentDir / "certs"
 
 when defined(windows):
   proc msvcrtPutenv(
@@ -3466,8 +3356,8 @@ elif hasAsyncDispatch:
       await sendBytes(st, @[byte('S')])
       let ctx = newContext(
         verifyMode = CVerifyNone,
-        certFile = certDir / "server.crt",
-        keyFile = certDir / "server.key",
+        certFile = CertDir / "server.crt",
+        keyFile = CertDir / "server.key",
       )
       wrapConnectedSocket(ctx, st, handshakeAsServer)
       let lenBuf = await readN(st, 4)
@@ -3519,8 +3409,7 @@ proc connectSystemRoots(): tuple[err: ref CatchableError, sslEnabled: bool] =
 
     # Made outside the async frames, which must not own them.
     waitFor testBody(
-      loadPrivateKey(readFile(certDir / "server.key")),
-      loadCertificate(readFile(certDir / "server.crt")),
+      loadPrivateKey(readCert("server.key")), loadCertificate(readCert("server.crt"))
     )
   else:
     proc testBody() {.async.} =
@@ -3561,8 +3450,7 @@ proc connectHangUpOverTls(): ref CatchableError =
       await body(ms, serveTlsStartup(ms, key, cert, hangUp = true))
 
     waitFor testBody(
-      loadPrivateKey(readFile(certDir / "server.key")),
-      loadCertificate(readFile(certDir / "server.crt")),
+      loadPrivateKey(readCert("server.key")), loadCertificate(readCert("server.crt"))
     )
   else:
     proc testBody() {.async.} =
@@ -3592,7 +3480,7 @@ suite "sslrootcert=system handshake":
     if not canVerifySystemRoots():
       skip()
     else:
-      withCertEnv(certDir / "ca.crt", ""):
+      withCertEnv(CertDir / "ca.crt", ""):
         let (err, sslEnabled) = connectSystemRoots()
         if err != nil:
           checkpoint err.msg
@@ -3603,7 +3491,7 @@ suite "sslrootcert=system handshake":
     if not canVerifySystemRoots():
       skip()
     else:
-      withCertEnv(certDir / "wrong_ca.crt", ""):
+      withCertEnv(CertDir / "wrong_ca.crt", ""):
         let (err, _) = connectSystemRoots()
         require err != nil
         check err of PgSecurityError
@@ -3612,7 +3500,7 @@ suite "sslrootcert=system handshake":
     test "SSL_CERT_DIR's hashed names verify the server":
       let dir = createTempDir("pg_cert_dir_", "")
       try:
-        copyFile(certDir / "ca.crt", dir / "0123abcd.0")
+        copyFile(CertDir / "ca.crt", dir / "0123abcd.0")
         withCertEnv("", dir):
           let (err, sslEnabled) = connectSystemRoots()
           check err == nil
@@ -3621,7 +3509,7 @@ suite "sslrootcert=system handshake":
         removeDir(dir)
 
     test "an unreadable SSL_CERT_FILE is a PgConfigError naming it":
-      let missing = certDir / "missing.crt"
+      let missing = CertDir / "missing.crt"
       withCertEnv(missing, ""):
         let (err, _) = connectSystemRoots()
         require err != nil
@@ -3631,8 +3519,8 @@ suite "sslrootcert=system handshake":
 when hasChronos:
   suite "systemRootPem (chronos)":
     test "SSL_CERT_FILE alone is read, named in the source":
-      let file = certDir / "ca.crt"
-      withCertEnv(file, certDir):
+      let file = CertDir / "ca.crt"
+      withCertEnv(file, CertDir):
         let roots = systemRootPem()
         check roots.pem == readFile(file)
         check roots.source == "SSL_CERT_FILE \"" & file & "\""
@@ -3666,7 +3554,7 @@ when hasChronos:
     test "a hashed file with broken PEM is left out, the rest still trusted":
       let dir = createTempDir("pg_cert_dir_", "")
       try:
-        let ca = readFile(certDir / "ca.crt")
+        let ca = readCert("ca.crt")
         writeFile(dir / "00000000.0", ca[0 ..< ca.len div 2]) # cut off mid-body
         writeFile(dir / "11111111.0", ca)
         withCertEnv("", dir):

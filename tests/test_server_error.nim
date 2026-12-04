@@ -24,11 +24,6 @@ from ../async_postgres/pg_connection/lifecycle {.all.} import foldFailures
 
 import mock_pg_server
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1", port: port, user: "test", database: "test", sslMode: sslDisable
-  )
-
 # Every listen redial first sleeps a backoff step, 1s by default. Restored at
 # the end.
 let savedBackoffUnitMs = listenBackoffUnitMs
@@ -51,13 +46,6 @@ type Redial = enum
 
 proc fatalError(sqlState: string): ref PgQueryError =
   (ref PgQueryError)(msg: sqlState, sqlState: sqlState, severity: "FATAL")
-
-proc connectError(cfg: ConnConfig): Future[ref PgConnectionError] {.async.} =
-  try:
-    let conn = await connect(cfg)
-    await conn.close()
-  except PgConnectionError as e:
-    return e
 
 proc replyToStartup(ms: MockServer, chunks: seq[seq[byte]]) {.async.} =
   ## Answer the StartupMessage with `chunks`, 50 ms apart, then close.

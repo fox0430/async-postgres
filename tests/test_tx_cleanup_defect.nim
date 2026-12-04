@@ -20,6 +20,7 @@ import mock_pg_server
 when hasChronos:
   import std/importutils
   import ../async_postgres/pg_pool {.all.}
+  import pool_fixtures
 
   privateAccess(PgConnection)
   privateAccess(PgPool)
@@ -51,49 +52,8 @@ when hasChronos:
     (tracer, log)
 
   proc mockConfig(port: int, tracer: PgTracer): ConnConfig =
-    ConnConfig(
-      host: "127.0.0.1",
-      port: port,
-      user: "test",
-      database: "test",
-      sslMode: sslDisable,
-      tracer: tracer,
-    )
-
-  proc closeErrors(pool: PgPool): ref seq[ref CatchableError] =
-    ## Errors `pool` reports to `onPoolCloseError`, recorded on a new tracer.
-    let log = new seq[ref CatchableError]
-    let tracer = PgTracer()
-    tracer.onPoolCloseError = proc(
-        data: TracePoolCloseErrorData
-    ) {.gcsafe, raises: [].} =
-      log[].add(data.err)
-    pool.config.tracer = tracer
-    log
-
-  proc makePool(
-      maxSize: int = 5, resetQuery: string = "", pipelined: bool = false
-  ): PgPool =
-    PgPool(
-      config: PoolConfig(
-        connConfig: ConnConfig(host: "127.0.0.1", port: 5432),
-        minSize: 0,
-        maxSize: maxSize,
-        maxWaiters: -1,
-        maintenanceInterval: seconds(30),
-        resetQuery: resetQuery,
-        resetQueryTimeout: seconds(5),
-        pipelined: pipelined,
-      ),
-      idle: initDeque[PooledConn](),
-      active: 0,
-      waiters: initDeque[Waiter](),
-      waiterCount: 0,
-      closed: false,
-    )
-
-  proc toPooled(conn: PgConnection): PooledConn =
-    PooledConn(conn: conn, lastUsedAt: Moment.now())
+    result = mockConfig(port)
+    result.tracer = tracer
 
   proc readQueryMessage(client: MockClient): Future[seq[byte]] {.async.} =
     ## Read one simple-protocol query message ('Q' + int32 length + body).

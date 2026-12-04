@@ -6,10 +6,7 @@ import std/unittest
 
 import ../async_postgres/[pg_errors, pg_protocol, pg_replication]
 
-proc cstr(buf: var seq[byte], s: string) =
-  for c in s:
-    buf.add(byte(c))
-  buf.add(0'u8)
+import pgoutput_fixtures
 
 proc beginPrepare(xid: int32, gid: string): seq[byte] =
   result.add(byte('b'))
@@ -47,30 +44,6 @@ proc rollbackPrepared(xid: int32, gid: string): seq[byte] =
   result.addInt64(333) # rollback time
   result.addInt32(xid)
   result.cstr(gid)
-
-proc streamStart(xid: int32): seq[byte] =
-  result.add(byte('S'))
-  result.addInt32(xid)
-  result.add(1'u8)
-
-proc relation(id: int32): seq[byte] =
-  result.add(byte('R'))
-  result.addInt32(id)
-  result.cstr("public")
-  result.cstr("t")
-  result.add(byte('d'))
-  result.addInt16(1)
-  result.add(0'u8)
-  result.cstr("a")
-  result.addInt32(23)
-  result.addInt32(-1)
-
-proc insert(id: int32): seq[byte] =
-  result.add(byte('I'))
-  result.addInt32(id)
-  result.add(byte('N'))
-  result.addInt16(1)
-  result.add(byte('n'))
 
 suite "pgoutput two-phase: stateless parsing":
   test "Begin Prepare":
@@ -145,7 +118,7 @@ suite "pgoutput two-phase: PgOutputDecoder":
   test "a prepared transaction attaches relations like any other":
     var d: PgOutputDecoder
     discard d.decode(beginPrepare(700, "g"))
-    discard d.decode(relation(16384))
+    discard d.decode(relation(16384, "public", ["a"]))
     let ins = d.decode(insert(16384))
     check ins.insert.relation.name == "t"
     check ins.streamXid == 0

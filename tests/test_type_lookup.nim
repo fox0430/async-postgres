@@ -12,11 +12,6 @@ import ../async_postgres/pg_connection/type_lookup
 
 import mock_pg_server
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1", port: port, user: "test", database: "test", sslMode: sslDisable
-  )
-
 proc oidRowDescription(): seq[byte] =
   buildRowDescriptionFields(
     @[("n", 25'i32, -1'i16), ("oid", 23'i32, 4'i16), ("typarray", 23'i32, 4'i16)]

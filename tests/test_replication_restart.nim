@@ -13,11 +13,6 @@ import ../async_postgres/pg_connection {.all.}
 
 import mock_pg_server
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1", port: port, user: "test", database: "test", sslMode: sslDisable
-  )
-
 # Captured by the closure-typed `ReplicationCallback`. Kept at module scope so
 # the callback body can mutate state without forcing a non-gcsafe seq capture.
 var callbackRan: bool

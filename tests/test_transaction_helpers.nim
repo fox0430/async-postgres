@@ -8,11 +8,6 @@ import ../async_postgres/[async_backend, pg_client, pg_connection, pg_protocol]
 
 import mock_pg_server
 
-proc mockConfig(port: int): ConnConfig =
-  ConnConfig(
-    host: "127.0.0.1", port: port, user: "test", database: "test", sslMode: sslDisable
-  )
-
 proc readPipeline(client: MockClient): Future[string] {.async.} =
   ## Read frontend messages through Sync; returns their type bytes in order.
   while true:

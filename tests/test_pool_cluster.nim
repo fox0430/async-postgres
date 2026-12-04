@@ -1,4 +1,4 @@
-import std/[unittest, deques, tables, importutils, strutils]
+import std/[unittest, deques, importutils, strutils]
 
 import ../async_postgres/[async_backend, pg_protocol]
 import ../async_postgres/pg_connection/types {.all.}
@@ -6,40 +6,13 @@ import ../async_postgres/pg_pool {.all.}
 import ../async_postgres/pg_pool_cluster {.all.}
 
 import mock_pg_server
+import pool_fixtures
 
 privateAccess(PgPool)
 privateAccess(PgConnection)
 privateAccess(PooledConn)
 privateAccess(Waiter)
 privateAccess(PgPoolCluster)
-
-proc mockConn(state: PgConnState = csReady, pool: PgPool = nil): PgConnection =
-  PgConnection(
-    recvBuf: @[],
-    state: state,
-    txStatus: tsIdle,
-    serverParams: initTable[string, string](),
-    createdAt: Moment.now(),
-    ownerPool: pool,
-  )
-
-proc makePool(minSize: int = 0, maxSize: int = 5): PgPool =
-  PgPool(
-    config: PoolConfig(
-      connConfig: ConnConfig(host: "localhost", port: 5432),
-      minSize: minSize,
-      maxSize: maxSize,
-      maxWaiters: -1,
-      maintenanceInterval: seconds(30),
-      # Session resets are covered by test_pool_session_reset.
-      resetQuery: "",
-    ),
-    idle: initDeque[PooledConn](),
-    active: 0,
-    waiters: initDeque[Waiter](),
-    waiterCount: 0,
-    closed: false,
-  )
 
 proc makeCluster(
     fallback = fallbackNone,
@@ -56,17 +29,6 @@ proc makeCluster(
   )
 
 when hasChronos:
-  proc closeErrors(pool: PgPool): ref seq[ref CatchableError] =
-    ## Errors `pool` reports to `onPoolCloseError`, recorded on a new tracer.
-    let log = new seq[ref CatchableError]
-    let tracer = PgTracer()
-    tracer.onPoolCloseError = proc(
-        data: TracePoolCloseErrorData
-    ) {.gcsafe, raises: [].} =
-      log[].add(data.err)
-    pool.config.tracer = tracer
-    log
-
   func hasWrappedDefect(log: seq[ref CatchableError]): bool =
     for e in log:
       if e of PgPoolError and (ref PgPoolError)(e).kind == pekDefectWrapped and

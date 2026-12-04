@@ -9,30 +9,11 @@ import ../async_postgres/pg_connection {.all.}
 import ../async_postgres/pg_connection/[buffer_io, simple_query, lifecycle]
 import ../async_postgres/pg_connection/types
 import ./clear_pg_env
+import ./e2e_common
 
 import std/importutils
 privateAccess(PgConnection)
 clearPgEnv()
-
-const
-  PgHost = "127.0.0.1"
-  PgPort = 15432
-  PgUser = "test"
-  PgPassword = "test"
-  PgDatabase = "test"
-
-proc plainConfig(): ConnConfig =
-  ConnConfig(
-    host: PgHost,
-    port: PgPort,
-    user: PgUser,
-    password: PgPassword,
-    database: PgDatabase,
-    sslMode: sslDisable,
-  )
-
-proc toBytes(s: string): seq[byte] =
-  @(s.toOpenArrayByte(0, s.high))
 
 # TraceContext helpers
 type

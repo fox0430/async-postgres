@@ -57,6 +57,29 @@ proc mkRow*(cells: seq[Option[seq[byte]]], fields: seq[FieldDescription]): Row =
       rd.buf.add(data)
   initRow(rd, 0)
 
+template msgOf*(body: untyped): string =
+  ## The message of the `PgTypeError` that `body` raises, "" if none.
+  block:
+    var msg = ""
+    try:
+      discard body
+    except PgTypeError as e:
+      msg = e.msg
+    msg
+
+proc jstZone*(): Timezone =
+  ## A fixed +09:00 zone, whose wall clock and calendar day differ from UTC's.
+  const west = -9 * 3600
+  proc fromTime(time: Time): ZonedTime {.nimcall, gcsafe, raises: [].} =
+    ZonedTime(isDst: false, utcOffset: west, time: time)
+
+  proc fromAdj(adjTime: Time): ZonedTime {.nimcall, gcsafe, raises: [].} =
+    ZonedTime(
+      isDst: false, utcOffset: west, time: adjTime + initDuration(seconds = west)
+    )
+
+  newTimezone("JST+09", fromTime, fromAdj)
+
 # User-defined enum fixtures
 
 type

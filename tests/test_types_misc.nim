@@ -1343,15 +1343,6 @@ suite "PgBit":
 suite "decode errors report positions as (len=, pos=)":
   # One shape for "where in the input did this fail" across the pg_types
   # parsers; `pos` is a 0-based byte offset into the string being parsed.
-  template msgOf(body: untyped): string =
-    block:
-      var msg = ""
-      try:
-        discard body
-      except PgTypeError as e:
-        msg = e.msg
-      msg
-
   test "hstore":
     check msgOf(parseHstoreText("bad")) == "hstore: expected '\"' (len=3, pos=0)"
     check msgOf(parseHstoreText("\"k\" bad")) == "hstore: expected '=>' (len=7, pos=4)"

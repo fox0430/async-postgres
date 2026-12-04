@@ -10,19 +10,6 @@ import ../async_postgres/pg_types/ranges {.all.}
 
 import types_common
 
-proc jstZone(): Timezone =
-  ## A fixed +09:00 zone, whose wall clock and calendar day differ from UTC's.
-  const west = -9 * 3600
-  proc fromTime(time: Time): ZonedTime {.nimcall, gcsafe, raises: [].} =
-    ZonedTime(isDst: false, utcOffset: west, time: time)
-
-  proc fromAdj(adjTime: Time): ZonedTime {.nimcall, gcsafe, raises: [].} =
-    ZonedTime(
-      isDst: false, utcOffset: west, time: adjTime + initDuration(seconds = west)
-    )
-
-  newTimezone("JST+09", fromTime, fromAdj)
-
 type SpanRecord = object
   span: PgRange[DateTime]
   spans: PgMultirange[DateTime]
@@ -1568,15 +1555,6 @@ suite "Range array row getters":
     check row.getInt4RangeArrayOpt(0).isNone
 
 suite "range array element errors carry the column number":
-  template msgOf(body: untyped): string =
-    block:
-      var msg = ""
-      try:
-        discard body
-      except PgTypeError as e:
-        msg = e.msg
-      msg
-
   test "text element failure names the column":
     let row: Row = @[some(toBytes("{[1,2],nope}"))]
     check msgOf(row.getInt4RangeArray(0)).startsWith("Column 0: ")
