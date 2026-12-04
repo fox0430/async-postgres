@@ -54,27 +54,6 @@ proc startSslProbe(ms: MockServer, closeAfterReply: bool) =
 # server and no PostgreSQL are needed.
 
 suite "TLS error paths: client cert/key/CA loading":
-  test "garbage CA content fails verify-ca":
-    proc runTest(): Future[ProbeResult] {.async.} =
-      let ms = startMockServer()
-      startSslProbe(ms, closeAfterReply = false)
-      var cfg = testConfig(ms.port, sslVerifyCa)
-      cfg.sslRootCert = "not a PEM certificate"
-      var raised = false
-      var msg = ""
-      try:
-        let conn = await connect(cfg)
-        await conn.close()
-      except PgError as e:
-        raised = true
-        msg = e.msg
-      await closeServer(ms)
-      (raised, msg)
-
-    let (raised, msg) = waitFor runTest()
-    check raised
-    check msg.len > 0
-
   test "a malformed CA reaches the caller as a config fault":
     # `connect` folds per-host failures into a `PgConnectionError` aggregate; a
     # PEM that can never parse has to escape that fold, or a reconnect loop
@@ -90,7 +69,7 @@ suite "TLS error paths: client cert/key/CA loading":
           let conn = await connect(cfg)
           await conn.close()
         except PgError as e:
-          configFault = e of PgConfigError
+          configFault = e of PgConfigError and e.msg.len > 0
       finally:
         await closeServer(ms)
       configFault

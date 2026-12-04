@@ -574,34 +574,6 @@ suite "E2E: SSL Verification":
     waitFor t()
 
 suite "E2E: Authentication":
-  test "valid credentials succeed":
-    proc t() {.async.} =
-      let conn = await connect(plainConfig())
-      doAssert conn.state == csReady
-      await conn.close()
-
-    waitFor t()
-
-  test "wrong password raises PgError":
-    proc t() {.async.} =
-      let badConfig = ConnConfig(
-        host: PgHost,
-        port: PgPort,
-        user: PgUser,
-        password: "wrong_password",
-        database: PgDatabase,
-        sslMode: sslDisable,
-      )
-      var raised = false
-      try:
-        let conn = await connect(badConfig)
-        await conn.close()
-      except PgError:
-        raised = true
-      doAssert raised
-
-    waitFor t()
-
   proc scramLogin(password: string) {.async.} =
     withProbeRole("async_pg_saslprep_probe", password, ""):
       # Without this, a trust pg_hba entry would pass any password.

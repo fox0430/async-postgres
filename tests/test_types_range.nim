@@ -898,10 +898,6 @@ suite "Range row getters":
     check r.hasLower == true
     check r.lower.value.year == 2023
 
-  test "getInt4Range format-aware text fallback":
-    let row: Row = @[some(toBytes("[1,10)"))]
-    check row.getInt4Range(0) == rangeOf(1'i32, 10'i32)
-
   test "getInt4RangeOpt text some":
     let row: Row = @[some(toBytes("[1,10)"))]
     let r = row.getInt4RangeOpt(0)

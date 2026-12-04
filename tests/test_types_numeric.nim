@@ -1125,6 +1125,7 @@ suite "PgMoney":
     let values = @[initPgMoney(100), initPgMoney(-50), initPgMoney(999999)]
     let p = toPgParam(values)
     check p.oid == OidMoneyArray
+    check p.format == 1
     let fields = @[mkField(OidMoneyArray, 1)]
     let row = mkRow(@[p.value], fields)
     check row.getMoneyArray(0) == values

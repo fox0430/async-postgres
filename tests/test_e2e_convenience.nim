@@ -695,12 +695,19 @@ suite "E2E: Convenience Query Methods":
 
   test "pool exec().affectedRows":
     proc t() {.async.} =
-      let conn = await connect(plainConfig())
-      discard await conn.exec("CREATE TEMP TABLE pool_ea2 (id int)")
-      discard await conn.exec("INSERT INTO pool_ea2 VALUES (1), (2)")
-      let cr = await conn.exec("DELETE FROM pool_ea2", newSeq[PgParam]())
-      doAssert cr.affectedRows == 2
-      await conn.close()
+      let pool = await newPool(initPoolConfig(plainConfig(), minSize = 1, maxSize = 2))
+      try:
+        # Not TEMP: consecutive pool calls may land on different connections.
+        discard await pool.exec("DROP TABLE IF EXISTS pool_ea2")
+        discard await pool.exec("CREATE TABLE pool_ea2 (id int)")
+        try:
+          discard await pool.exec("INSERT INTO pool_ea2 VALUES (1), (2)")
+          let cr = await pool.exec("DELETE FROM pool_ea2")
+          doAssert cr.affectedRows == 2
+        finally:
+          discard await pool.exec("DROP TABLE IF EXISTS pool_ea2")
+      finally:
+        await pool.close()
 
     waitFor t()
 
