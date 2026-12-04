@@ -102,7 +102,8 @@ type
   PgSecurityError* = object of PgConnectionError
     ## The client refused the connection to uphold a config requirement
     ## (``sslmode=require`` or stronger, failing closed where the backend cannot
-    ## verify; ``channel_binding=require``; ``require_auth``; direct-SSL ALPN) or
+    ## verify; ``channel_binding=require``; ``require_auth``;
+    ## ``min_protocol_version``; direct-SSL ALPN) or
     ## a tampering check a genuine server always passes (SCRAM signature, nonce,
     ## message order and iteration floor; data injected after 'S';
     ## SCRAM-SHA-256-PLUS offered without TLS).

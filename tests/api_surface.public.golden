@@ -64,6 +64,7 @@ async_postgres.nim	export pg_protocol.MaxServerParams
 async_postgres.nim	export pg_protocol.MaxServerParamsBytes
 async_postgres.nim	export pg_protocol.ParseResult
 async_postgres.nim	export pg_protocol.ParseState
+async_postgres.nim	export pg_protocol.PgProtocolVersion
 async_postgres.nim	export pg_protocol.Row
 async_postgres.nim	export pg_protocol.RowData
 async_postgres.nim	export pg_protocol.TransactionStatus
@@ -532,6 +533,7 @@ async_postgres/pg_connection.nim	export types.notifyMaxQueue
 async_postgres/pg_connection.nim	export types.notifyMaxQueueBytes
 async_postgres/pg_connection.nim	export types.pid
 async_postgres/pg_connection.nim	export types.port
+async_postgres/pg_connection.nim	export types.protocolVersion
 async_postgres/pg_connection.nim	export types.repr
 async_postgres/pg_connection.nim	export types.serverParam
 async_postgres/pg_connection.nim	export types.serverParams
@@ -623,7 +625,9 @@ async_postgres/pg_connection/types.nim	ConnConfig.keepAliveIdle
 async_postgres/pg_connection/types.nim	ConnConfig.keepAliveInterval
 async_postgres/pg_connection/types.nim	ConnConfig.loadBalanceHosts
 async_postgres/pg_connection/types.nim	ConnConfig.maxMessageSize
+async_postgres/pg_connection/types.nim	ConnConfig.maxProtocolVersion
 async_postgres/pg_connection/types.nim	ConnConfig.maxScramIterations
+async_postgres/pg_connection/types.nim	ConnConfig.minProtocolVersion
 async_postgres/pg_connection/types.nim	ConnConfig.passFile
 async_postgres/pg_connection/types.nim	ConnConfig.password
 async_postgres/pg_connection/types.nim	ConnConfig.port
@@ -838,6 +842,7 @@ async_postgres/pg_connection/types.nim	notifyMaxQueue
 async_postgres/pg_connection/types.nim	notifyMaxQueueBytes
 async_postgres/pg_connection/types.nim	pid
 async_postgres/pg_connection/types.nim	port
+async_postgres/pg_connection/types.nim	protocolVersion
 async_postgres/pg_connection/types.nim	repr
 async_postgres/pg_connection/types.nim	repr#2
 async_postgres/pg_connection/types.nim	repr#3
@@ -1106,7 +1111,7 @@ async_postgres/pg_protocol.nim	BackendMessage.errorFields
 async_postgres/pg_protocol.nim	BackendMessage.fields
 async_postgres/pg_protocol.nim	BackendMessage.kind
 async_postgres/pg_protocol.nim	BackendMessage.md5Salt
-async_postgres/pg_protocol.nim	BackendMessage.newestMinorVersion
+async_postgres/pg_protocol.nim	BackendMessage.negotiatedVersion
 async_postgres/pg_protocol.nim	BackendMessage.noticeFields
 async_postgres/pg_protocol.nim	BackendMessage.notifChannel
 async_postgres/pg_protocol.nim	BackendMessage.notifPayload
@@ -1194,6 +1199,9 @@ async_postgres/pg_protocol.nim	ParseState
 async_postgres/pg_protocol.nim	ParseState.psComplete
 async_postgres/pg_protocol.nim	ParseState.psDataRow
 async_postgres/pg_protocol.nim	ParseState.psIncomplete
+async_postgres/pg_protocol.nim	PgProtocolVersion
+async_postgres/pg_protocol.nim	PgProtocolVersion.pv30
+async_postgres/pg_protocol.nim	PgProtocolVersion.pv32
 async_postgres/pg_protocol.nim	Row
 async_postgres/pg_protocol.nim	RowData
 async_postgres/pg_protocol.nim	RowData.buf
@@ -1239,6 +1247,7 @@ async_postgres/pg_protocol.nim	copyDoneMsg
 async_postgres/pg_protocol.nim	data
 async_postgres/pg_protocol.nim	encodeBind
 async_postgres/pg_protocol.nim	encodeCancelRequest
+async_postgres/pg_protocol.nim	encodeCancelRequest#2
 async_postgres/pg_protocol.nim	encodeClose
 async_postgres/pg_protocol.nim	encodeCopyData
 async_postgres/pg_protocol.nim	encodeCopyDone

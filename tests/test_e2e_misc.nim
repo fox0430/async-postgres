@@ -250,6 +250,19 @@ suite "E2E: Logical Replication":
 
     waitFor t()
 
+  test "a replication connection speaks protocol 3.2":
+    proc t() {.async.} =
+      var cfg = plainConfig()
+      cfg.minProtocolVersion = pv32
+      cfg.maxProtocolVersion = pv32
+      let conn = await connectReplication(cfg)
+      doAssert conn.protocolVersion == pv32
+      let info = await conn.identifySystem()
+      doAssert info.dbName == PgDatabase
+      await conn.close()
+
+    waitFor t()
+
   test "create and drop temporary replication slot":
     proc t() {.async.} =
       let conn = await connectReplication(plainConfig())
@@ -915,8 +928,9 @@ suite "E2E: Physical Replication":
         "SELECT pg_drop_replication_slot('test_phys_e2e') " &
           "FROM pg_replication_slots WHERE slot_name = 'test_phys_e2e'"
       )
+      # Reserve WAL now: otherwise the CHECKPOINT below may remove startLsn's segment.
       discard await writer.simpleQuery(
-        "SELECT pg_create_physical_replication_slot('test_phys_e2e')"
+        "SELECT pg_create_physical_replication_slot('test_phys_e2e', true)"
       )
 
       let replConn = await connectReplication(plainConfig(), rmPhysical)

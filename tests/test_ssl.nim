@@ -1694,7 +1694,7 @@ proc sessionAt(port: int, mode: SslMode, overTls: bool): PgConnection =
     sslEnabled: overTls,
     sslHost: "127.0.0.1",
     pid: 1234,
-    secretKey: 5678,
+    cancelKey: @(encodeInt32(5678)),
   )
 
 suite "Cancel over TLS":
@@ -3632,9 +3632,10 @@ template withCertEnv(file, dir: string, body: untyped) =
 
 when hasChronos:
   proc serveTlsStartup(
-      ms: MockServer, key: TLSPrivateKey, cert: TLSCertificate
+      ms: MockServer, key: TLSPrivateKey, cert: TLSCertificate, hangUp = false
   ) {.async.} =
-    ## Answer one SSLRequest, then a StartupMessage over TLS with ReadyForQuery.
+    ## Answer one SSLRequest, then a StartupMessage over TLS with ReadyForQuery
+    ## (``hangUp``: by closing, as a pooler refusing the version does).
     let st = await ms.accept()
     let reader = newAsyncStreamReader(st)
     let writer = newAsyncStreamWriter(st)
@@ -3649,6 +3650,8 @@ when hasChronos:
       var lenBuf = newSeq[byte](4)
       await tls.reader.readExactly(addr lenBuf[0], 4)
       discard await tls.reader.read(decodeInt32(lenBuf, 0) - 4)
+      if hangUp:
+        raise newException(CatchableError, "hang up")
       var resp: seq[byte]
       resp.add(buildBackendMsg('R', @[0'u8, 0, 0, 0]))
       resp.add(buildBackendMsg('Z', @[byte('I')]))
@@ -3664,7 +3667,7 @@ when hasChronos:
     await closeClient(st)
 
 elif hasAsyncDispatch:
-  proc serveTlsStartup(ms: MockServer) {.async.} =
+  proc serveTlsStartup(ms: MockServer, hangUp = false) {.async.} =
     ## As the chronos one, with OpenSSL.
     let st = await ms.accept()
     try:
@@ -3678,6 +3681,8 @@ elif hasAsyncDispatch:
       wrapConnectedSocket(ctx, st, handshakeAsServer)
       let lenBuf = await readN(st, 4)
       discard await readN(st, decodeInt32(lenBuf, 0) - 4)
+      if hangUp:
+        raise newException(CatchableError, "hang up")
       var resp: seq[byte]
       resp.add(buildBackendMsg('R', @[0'u8, 0, 0, 0]))
       resp.add(buildBackendMsg('Z', @[byte('I')]))
@@ -3733,6 +3738,56 @@ proc connectSystemRoots(): tuple[err: ref CatchableError, sslEnabled: bool] =
 
     waitFor testBody()
   res
+
+proc connectHangUpOverTls(): ref CatchableError =
+  ## Protocol 3.2 over TLS to a server that closes on the StartupMessage.
+  doAssert ensureTestCerts(),
+    "test certificates missing; install openssl and run `bash tests/gen_certs.sh`"
+  var res: ref CatchableError
+
+  proc body(ms: MockServer, serverFut: Future[void]) {.async.} =
+    let config = ConnConfig(
+      host: "127.0.0.1",
+      port: ms.port,
+      user: "test",
+      database: "test",
+      sslMode: sslRequire,
+      maxProtocolVersion: pv32,
+      connectTimeout: seconds(5),
+    )
+    try:
+      let conn = await connect(config)
+      await conn.close()
+    except CatchableError as e:
+      res = e
+    finally:
+      await serverFut.wait(seconds(5))
+      await closeServer(ms)
+
+  when hasChronos:
+    proc testBody(key: TLSPrivateKey, cert: TLSCertificate) {.async.} =
+      let ms = startMockServer()
+      await body(ms, serveTlsStartup(ms, key, cert, hangUp = true))
+
+    waitFor testBody(
+      loadPrivateKey(readFile(certDir / "server.key")),
+      loadCertificate(readFile(certDir / "server.crt")),
+    )
+  else:
+    proc testBody() {.async.} =
+      let ms = startMockServer()
+      await body(ms, serveTlsStartup(ms, hangUp = true))
+
+    waitFor testBody()
+  res
+
+suite "protocol version hint over TLS":
+  test "a hang-up on the StartupMessage carries the hint":
+    let err = connectHangUpOverTls()
+    check err of PgConnectionError
+    let cause = (ref PgConnectionError)(err).attempts[^1]
+    checkpoint cause.msg
+    check "a server or pooler that predates protocol negotiation" in cause.msg
 
 proc canVerifySystemRoots(): bool =
   ## Apple's system libssl lacks `SSL_set1_host`, so verify-full fails closed.

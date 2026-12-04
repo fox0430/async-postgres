@@ -333,6 +333,26 @@ proc buildBackendKeyData*(pid, secretKey: int32): seq[byte] =
   body.addInt32(secretKey)
   buildBackendMsg('K', body)
 
+proc buildBackendKeyData*(pid: int32, key: openArray[byte]): seq[byte] =
+  ## Protocol 3.2 form: a key of any length.
+  var body: seq[byte]
+  body.addInt32(pid)
+  body.add(key)
+  buildBackendMsg('K', body)
+
+proc buildNegotiateProtocolVersion*(
+    version: int32, options: openArray[string] = []
+): seq[byte] =
+  ## ``version`` is the full number the server sends, e.g. 196608 for 3.0.
+  var body: seq[byte]
+  body.addInt32(version)
+  body.addInt32(int32(options.len))
+  for o in options:
+    for c in o:
+      body.add(byte(c))
+    body.add(0'u8)
+  buildBackendMsg('v', body)
+
 proc buildReadyForQuery*(status: char = 'I'): seq[byte] =
   buildBackendMsg('Z', @[byte(status)])
 
@@ -492,6 +512,34 @@ proc drainStartupMessage*(client: MockClient) {.async.} =
   let msgLen = decodeInt32(lenBuf, 0)
   if msgLen > 4:
     discard await readN(client, msgLen - 4)
+
+func startupPairs(body: openArray[byte]): seq[(string, string)] =
+  ## The key/value pairs after the version in a StartupMessage body.
+  var i = 4
+  var pair: seq[string]
+  var cur = ""
+  while i < body.len:
+    if body[i] == 0'u8:
+      if cur.len == 0 and pair.len == 0:
+        break # terminator
+      pair.add(cur)
+      cur = ""
+      if pair.len == 2:
+        result.add((pair[0], pair[1]))
+        pair.setLen(0)
+    else:
+      cur.add(char(body[i]))
+    inc i
+
+proc readStartupMessage*(
+    client: MockClient
+): Future[tuple[version: int32, params: seq[(string, string)]]] {.async.} =
+  ## Read the StartupMessage, returning the version it requests and its pairs.
+  let lenBuf = await readN(client, 4)
+  let msgLen = decodeInt32(lenBuf, 0)
+  let body = await readN(client, msgLen - 4)
+  result.version = decodeInt32(body, 0)
+  result.params = startupPairs(body)
 
 proc drainFrontendMessage*(
     client: MockClient

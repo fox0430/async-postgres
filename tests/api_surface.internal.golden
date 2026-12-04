@@ -257,6 +257,7 @@ async_postgres/pg_connection/types.nim	beginSendBuf
 async_postgres/pg_connection/types.nim	beginTlsBase
 async_postgres/pg_connection/types.nim	borrowed
 async_postgres/pg_connection/types.nim	borrowedByUser
+async_postgres/pg_connection/types.nim	cancelKey
 async_postgres/pg_connection/types.nim	cancelTarget
 async_postgres/pg_connection/types.nim	checkBorrowable
 async_postgres/pg_connection/types.nim	checkNotClosed
@@ -343,8 +344,8 @@ async_postgres/pg_connection/types.nim	noteBackendKeyData
 async_postgres/pg_connection/types.nim	noteCommandTag
 async_postgres/pg_connection/types.nim	noteConnectTimeZone
 async_postgres/pg_connection/types.nim	noteListenPumpStarted
-async_postgres/pg_connection/types.nim	noteNegotiatedProtocol
 async_postgres/pg_connection/types.nim	notePoolCallbacks
+async_postgres/pg_connection/types.nim	noteProtocolVersion
 async_postgres/pg_connection/types.nim	noteReplReported
 async_postgres/pg_connection/types.nim	noteReplSentFlush
 async_postgres/pg_connection/types.nim	noteReplWriteFailure
@@ -400,7 +401,6 @@ async_postgres/pg_connection/types.nim	requireStaged
 async_postgres/pg_connection/types.nim	resetWireState
 async_postgres/pg_connection/types.nim	restoreClientSession
 async_postgres/pg_connection/types.nim	retiredInScope
-async_postgres/pg_connection/types.nim	secretKey
 async_postgres/pg_connection/types.nim	sendBuf
 async_postgres/pg_connection/types.nim	sendBufLen
 async_postgres/pg_connection/types.nim	serverCertDer
@@ -454,6 +454,8 @@ async_postgres/pg_gensym.nim	macroSym
 async_postgres/pg_gensym.nim	macroSymLocals
 async_postgres/pg_pool.nim	buildReleaseAndReraise
 async_postgres/pg_pool.nim	releaseReclaimed
+async_postgres/pg_protocol.nim	MaxCancelKeyLen
+async_postgres/pg_protocol.nim	MinCancelKeyLen
 async_postgres/pg_protocol.nim	addBindPayload
 async_postgres/pg_protocol.nim	addInt64
 async_postgres/pg_protocol.nim	bindLengthOverhead
@@ -487,6 +489,7 @@ async_postgres/pg_protocol.nim	startupFixedBytes
 async_postgres/pg_protocol.nim	startupParamBytes
 async_postgres/pg_protocol.nim	startupUserKey
 async_postgres/pg_protocol.nim	typeByte
+async_postgres/pg_protocol.nim	wireVersion
 async_postgres/pg_protocol.nim	withAtomicMessage
 async_postgres/pg_saslprep.nim	saslprep
 async_postgres/pg_sql_lexer.nim	sqlIdentContChars

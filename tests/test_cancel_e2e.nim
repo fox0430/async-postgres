@@ -10,6 +10,7 @@ import std/[unittest, importutils]
 import ../async_postgres/[async_backend, pg_client]
 import ../async_postgres/pg_connection {.all.}
 import ./e2e_common
+from ../async_postgres/pg_protocol import PgProtocolVersion
 
 privateAccess(PgConnection)
 
@@ -158,8 +159,7 @@ suite "E2E: Cancel with invalid secret key":
     proc t() {.async.} =
       let conn = await connect(plainConfig())
       # Tamper the secret key so the CancelRequest is rejected by the server.
-      let origSecret = conn.secretKey
-      conn.secretKey = origSecret xor 0x5A5A5A5A'i32
+      conn.cancelKey[0] = conn.cancelKey[0] xor 0x5A'u8
 
       let fut = conn.query("SELECT pg_sleep(0.5)")
       await sleepAsync(milliseconds(100))
@@ -168,6 +168,57 @@ suite "E2E: Cancel with invalid secret key":
       let res = await fut
       doAssert res.rowCount == 1
       doAssert conn.state == csReady
+      await conn.close()
+
+    waitFor t()
+
+# protocol 3.2
+
+suite "E2E: Cancel under protocol 3.2":
+  proc v32Config(): ConnConfig =
+    result = plainConfig()
+    result.minProtocolVersion = pv32
+    result.maxProtocolVersion = pv32
+
+  test "a 3.2 session cancels with its 32-byte key":
+    proc t() {.async.} =
+      let conn = await connect(v32Config())
+      doAssert conn.protocolVersion == pv32
+      doAssert conn.cancelKey.len == 32, $conn.cancelKey.len
+      let fut = conn.query("SELECT pg_sleep(30)")
+      await sleepAsync(milliseconds(100))
+      await conn.cancel()
+      var raised = false
+      try:
+        discard await fut
+      except PgQueryError as e:
+        raised = true
+        doAssert e.isCanceled, "expected 57014, got: " & e.sqlState
+      doAssert raised, "query should have raised"
+      await conn.close()
+
+    waitFor t()
+
+  test "a 3.2 key with one byte changed cancels nothing":
+    proc t() {.async.} =
+      let conn = await connect(v32Config())
+      conn.cancelKey[^1] = conn.cancelKey[^1] xor 0x01'u8
+      let fut = conn.query("SELECT pg_sleep(0.5)")
+      await sleepAsync(milliseconds(100))
+      await conn.cancel()
+      let res = await fut
+      doAssert res.rowCount == 1
+      await conn.close()
+
+    waitFor t()
+
+  test "an explicit 3.0 runs 3.0 with a 4-byte key":
+    proc t() {.async.} =
+      var cfg = plainConfig()
+      cfg.maxProtocolVersion = pv30
+      let conn = await connect(cfg)
+      doAssert conn.protocolVersion == pv30
+      doAssert conn.cancelKey.len == 4
       await conn.close()
 
     waitFor t()

@@ -122,6 +122,7 @@ export types.TraceDeprecatedAuthData
 export types.TraceAdvisoryUnlockFailedData
 export types.txStatus
 export types.pid
+export types.protocolVersion
 export types.host
 export types.port
 export types.config

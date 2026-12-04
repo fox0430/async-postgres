@@ -329,9 +329,23 @@ type
       ## Host ordering for multi-host connections (libpq `load_balance_hosts`);
       ## see `LoadBalanceHosts`. `lbhDisable` (default) preserves the configured
       ## order.
+    minProtocolVersion*: PgProtocolVersion
+      ## Lowest protocol version the connection accepts (libpq
+      ## ``min_protocol_version``; default ``pv30``). A server or pooler that
+      ## negotiates down to less fails ``connect`` with ``PgSecurityError``;
+      ## one that refuses the version by closing or with an error fails as
+      ## ``PgConnectionError``, and one that ignores it connects. ``pv32`` does
+      ## not guarantee a long cancel key: a proxy that ignores the version may
+      ## still hand out a 4-byte one, which is accepted as libpq does.
+    maxProtocolVersion*: PgProtocolVersion
+      ## Version requested in the startup packet (libpq
+      ## ``max_protocol_version``; default ``pv30``). Must not be below
+      ## ``minProtocolVersion``. ``pv32`` may be refused by a pooler that
+      ## predates protocol negotiation; no fallback to 3.0 is attempted.
     extraParams*: seq[(string, string)]
       ## Additional StartupMessage parameters (unknown DSN keys land here).
       ## Forwarded verbatim; treat as trusted config — typos are not rejected.
+      ## A ``_pq_.`` key (a protocol extension) raises ``PgConfigError``.
       ## Exception: ``client_encoding`` is always sent as UTF8, and another
       ## value (also via ``-c`` in ``options``) raises ``PgConfigError``.
       ## Likewise ``DateStyle`` is always sent with the ISO output style, so it
@@ -441,16 +455,12 @@ type
       ## soon as a read dies, while the requests it was reading for are still
       ## running server-side and are what a ``CancelRequest`` must abort.
     pid: int32
-    secretKey: int32
+    cancelKey: seq[byte] ## From BackendKeyData; empty when none was sent.
+    protocolVersion: PgProtocolVersion
     serverParams: Table[string, string]
     serverParamsBytes: int
       ## Running sum of ``name.len + value.len`` over ``serverParams`` entries.
       ## Enforced against ``MaxServerParamsBytes`` on every ``ParameterStatus``.
-    negotiatedMinorVersion: int32
-      ## Highest minor version the server supports, from `NegotiateProtocolVersion`.
-      ## Zero when no such message was seen.
-    unrecognizedStartupOptions: seq[string]
-      ## `_pq_.*` options the server rejected, from `NegotiateProtocolVersion`.
     txStatus: TransactionStatus
     retiredInScope: bool
       ## Retired by a transaction or savepoint macro's cancel on a settled wire,
@@ -1265,13 +1275,24 @@ func cancelTarget*(conn: PgConnection): lent seq[DialTarget] {.inline.} =
 func sslHost*(conn: PgConnection): string {.inline.} =
   conn.sslHost
 
-func secretKey*(conn: PgConnection): int32 {.inline.} =
-  conn.secretKey
+func cancelKey*(conn: PgConnection): lent seq[byte] {.inline.} =
+  ## The secret key from ``BackendKeyData``; empty if the server sent none.
+  conn.cancelKey
 
-proc noteBackendKeyData*(conn: PgConnection, pid, secret: int32) {.inline.} =
-  ## Record ``BackendKeyData``: the pid and secret move together for ``cancel``.
+func protocolVersion*(conn: PgConnection): PgProtocolVersion {.inline.} =
+  ## Protocol version the connection runs (libpq ``PQfullProtocolVersion``).
+  ## With no ``NegotiateProtocolVersion`` reply it is the version requested:
+  ## a proxy that ignores the version is taken at its word, harmlessly, as
+  ## the cancel key it sends is echoed back whatever its length.
+  conn.protocolVersion
+
+proc noteBackendKeyData*(conn: PgConnection, pid: int32, key: seq[byte]) {.inline.} =
+  ## Record ``BackendKeyData``: the pid and key move together for ``cancel``.
   conn.pid = pid
-  conn.secretKey = secret
+  conn.cancelKey = key
+
+proc noteProtocolVersion*(conn: PgConnection, v: PgProtocolVersion) {.inline.} =
+  conn.protocolVersion = v
 
 proc graftReconnectedSession*(conn, src: PgConnection) =
   ## Move a fresh connection's wire and session identity onto ``conn`` for an
@@ -1283,7 +1304,8 @@ proc graftReconnectedSession*(conn, src: PgConnection) =
   conn.cancelTarget = src.cancelTarget
   conn.sslHost = src.sslHost
   conn.pid = src.pid
-  conn.secretKey = src.secretKey
+  conn.cancelKey = src.cancelKey
+  conn.protocolVersion = src.protocolVersion
   conn.serverParams = src.serverParams
   conn.serverParamsBytes = src.serverParamsBytes
   conn.connectTimeZone = src.connectTimeZone
@@ -1350,13 +1372,6 @@ proc resetWireState*(conn: PgConnection) =
   conn.sendBuf.setLen(0)
   conn.pendingSyncs = 0
   conn.unsyncedWrite = false
-
-proc noteNegotiatedProtocol*(
-    conn: PgConnection, minor: int32, opts: seq[string]
-) {.inline.} =
-  ## Record a ``NegotiateProtocolVersion`` reply; the two fields arrive together.
-  conn.negotiatedMinorVersion = minor
-  conn.unrecognizedStartupOptions = opts
 
 proc notifyCallback*(conn: PgConnection): var NotifyCallback {.inline.} =
   conn.notifyCallback

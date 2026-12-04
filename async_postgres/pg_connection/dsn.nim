@@ -19,6 +19,7 @@ import std/[strutils, options, sequtils]
 from std/os import getEnv
 
 import ../[async_backend, pg_errors]
+from ../pg_protocol import PgProtocolVersion
 from ../pg_types/encoding import hexNibble
 import types, conf_files
 
@@ -503,6 +504,33 @@ proc optionsTimeZone*(options: string): Option[string] =
     if isGucName(name, "TimeZone"):
       result = some(value)
 
+proc parseProtocolVersion(key, val: string): PgProtocolVersion =
+  ## libpq's values: ``3.0``, ``3.2`` or ``latest``; ``3.1`` and "" are invalid.
+  if val == "latest":
+    return high(PgProtocolVersion)
+  for v in PgProtocolVersion:
+    if val == $v:
+      return v
+  raise newException(PgConfigError, "invalid " & key & " value (len=" & $val.len & ")")
+
+proc checkStartupParamName(key: string) =
+  ## ``_pq_.`` names request protocol extensions, whose messages this client
+  ## could not read.
+  if key.startsWith("_pq_."):
+    raise newException(
+      PgConfigError,
+      "startup parameter \"" & key &
+        "\" requests a protocol extension, which this client does not support",
+    )
+
+proc checkProtocolRange(config: ConnConfig) =
+  if config.minProtocolVersion > config.maxProtocolVersion:
+    raise newException(
+      PgConfigError,
+      "min_protocol_version " & $config.minProtocolVersion &
+        " is greater than max_protocol_version " & $config.maxProtocolVersion,
+    )
+
 proc applyParam(result: var ConnConfig, key, val: string) =
   ## Apply a single connection parameter to a ConnConfig.
   ##
@@ -625,6 +653,10 @@ proc applyParam(result: var ConnConfig, key, val: string) =
       raise newException(
         PgConfigError, "max_message_size must be non-negative (len=" & $val.len & ")"
       )
+  of "min_protocol_version":
+    result.minProtocolVersion = parseProtocolVersion(key, val)
+  of "max_protocol_version":
+    result.maxProtocolVersion = parseProtocolVersion(key, val)
   of "max_scram_iterations":
     result.maxScramIterations = parseDsnInt(val, "max_scram_iterations", cInt = false)
     if result.maxScramIterations < 0:
@@ -641,6 +673,7 @@ proc applyParam(result: var ConnConfig, key, val: string) =
         checkDateStyle(val)
       elif key == "options":
         checkOptionsPinnedParams(val)
+      checkStartupParamName(key)
       result.extraParams.add((key, val))
 
 type
@@ -1084,7 +1117,9 @@ proc validateConnConfig*(config: var ConnConfig) =
   ## ``host``/``hostaddr``/``port`` are mirrored from ``hosts[0]``, which is
   ## what ``getHosts`` dials. Negative ``connectTimeout`` becomes
   ## ``ZeroDuration``. A ``credentialsProvider`` alongside a non-empty
-  ## ``password`` is rejected: which one is sent would not show.
+  ## ``password`` is rejected: which one is sent would not show. So are a
+  ## ``minProtocolVersion`` above ``maxProtocolVersion`` and an
+  ## ``extraParams`` name starting with ``_pq_.``.
   rejectRawNul(config)
   if config.credentialsProvider != nil and config.password.len > 0:
     raise newException(
@@ -1159,7 +1194,9 @@ proc validateConnConfig*(config: var ConnConfig) =
     raise newException(PgConfigError, "max_message_size must be non-negative")
   if config.maxScramIterations < 0:
     raise newException(PgConfigError, "max_scram_iterations must be non-negative")
+  checkProtocolRange(config)
   for (k, v) in config.extraParams:
+    checkStartupParamName(k)
     if isGucName(k, "client_encoding"):
       checkClientEncoding(v)
     elif isGucName(k, "DateStyle"):
@@ -1197,6 +1234,8 @@ proc initConnConfig*(
     passFile = "",
     tcpUserTimeout = 0,
     sslRootCertSystem = false,
+    minProtocolVersion = pv30,
+    maxProtocolVersion = pv30,
 ): ConnConfig =
   ## Create a connection configuration with sensible defaults.
   ## For DSN-based configuration, use `parseDsn` instead. Unlike `parseDsn`,
@@ -1209,7 +1248,9 @@ proc initConnConfig*(
   ## DSN parsers). An empty ``host`` with no ``hostaddr`` is rejected, like an
   ## explicitly empty ``host`` in a DSN. ``sslRootCertSystem`` needs
   ## ``sslMode = sslVerifyFull`` passed too: the default ``sslPrefer`` is not
-  ## raised as ``parseDsn`` raises an unset sslmode.
+  ## raised as ``parseDsn`` raises an unset sslmode. Likewise a
+  ## ``minProtocolVersion`` of ``pv32`` needs ``maxProtocolVersion = pv32``:
+  ## ``parseDsn`` raises an unset ``max_protocol_version`` to match.
   result = ConnConfig(
     host: host,
     port: port,
@@ -1240,6 +1281,8 @@ proc initConnConfig*(
     maxScramIterations: maxScramIterations,
     passFile: passFile,
     tcpUserTimeout: tcpUserTimeout,
+    minProtocolVersion: minProtocolVersion,
+    maxProtocolVersion: maxProtocolVersion,
   )
   validateConnConfig(result)
   validateClientCertConfig(result)
@@ -1312,7 +1355,7 @@ proc libpqOnly(key, val: string): LibpqOnly =
   ## libpq keywords this client does not implement. Ignoring one that asks
   ## for a check or a limit would quietly weaken the connection, so those are
   ## rejected unless the value asks for what already holds (TLS 1.2 or later,
-  ## protocol 3.0, no GSS encryption, a client certificate only if set, or
+  ## no GSS encryption, a client certificate only if set, or
   ## none when none is set). A value libpq itself refuses is `loInvalid`.
   ##
   ## An empty value (never a variable's, which counts as unset) is stored by
@@ -1345,17 +1388,6 @@ proc libpqOnly(key, val: string): LibpqOnly =
     case val
     of "disable", "prefer": loIgnore
     of "require": loReject
-    else: loInvalid
-  of "min_protocol_version":
-    case val
-    of "3.0": loIgnore
-    of "3.2", "latest": loReject
-    else: loInvalid
-  of "max_protocol_version":
-    # The client speaks protocol 3.0, so every value libpq reads is a cap it
-    # never exceeds.
-    case val
-    of "3.0", "3.2", "latest": loIgnore
     else: loInvalid
   of "krbsrvname", "gsslib", "gssdelegation", "sslcompression", "sslpassword",
       "sslkeylogfile", "oauth_issuer", "oauth_client_id", "oauth_client_secret",
@@ -1610,10 +1642,16 @@ proc applyFields(f: DsnFields, defaultsDir = ""): ConnConfig =
   var systemOrigin = "" # of sslrootcert=system
   var tcpUserTimeout = none(DsnItem)
   var fallbackAppName = ""
+  var minVersion = none(DsnItem)
+  var maxVersion = none(DsnItem)
   for it in f.items:
     case it.key
     of "service":
       continue
+    of "min_protocol_version":
+      minVersion = some(it)
+    of "max_protocol_version":
+      maxVersion = some(it)
     of "sslmode":
       modeGiven = true
       modeOrigin = it.origin
@@ -1667,6 +1705,15 @@ proc applyFields(f: DsnFields, defaultsDir = ""): ConnConfig =
       result.applyParam(it.key, it.val)
     except PgConfigError as e:
       raise e.withOrigin(it.origin)
+  if minVersion.isSome and maxVersion.isNone and result.minProtocolVersion > pv30:
+    # As libpq: a minimum alone lifts the default 3.0 cap to the latest.
+    result.maxProtocolVersion = high(PgProtocolVersion)
+  try:
+    checkProtocolRange(result)
+  except PgConfigError as e:
+    raise e.withOrigin(
+      joinOrigins([minVersion.get(DsnItem()).origin, maxVersion.get(DsnItem()).origin])
+    )
   if result.sslRootCertSystem:
     # As libpq: verify-full unless an sslmode is set anywhere, raised before
     # anything below reads the sslmode.

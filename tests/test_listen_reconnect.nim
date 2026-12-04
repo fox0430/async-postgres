@@ -238,12 +238,19 @@ suite "reconnectInPlace host/port failover":
       aPid = 1111'i32
       aSecret = 2222'i32
       bPid = 3333'i32
-      bSecret = 4444'i32
+      bKey = block:
+        var k = newSeq[byte](32)
+        for i in 0 ..< k.len:
+          k[i] = byte(0xA0 + i)
+        k
     var portA, portB = -1
     var initialPort = -1
+    var initialVersion = pv32
     var finalState: PgConnState
     var finalHostIsLoopback = false
-    var finalPort, finalPid, finalSecret = -1
+    var finalPort, finalPid = -1
+    var finalKeyIsB = false
+    var finalVersion = pv30
 
     proc testBody() {.async.} =
       let msA = startMockServer()
@@ -253,15 +260,27 @@ suite "reconnectInPlace host/port failover":
       var scA, scB: MockClient
       proc serverHandler() {.async.} =
         # Connection 1: original transport, served by host A.
-        scA = await acceptAndReady(msA, pid = aPid, secretKey = aSecret)
+        # A negotiates down to 3.0; B speaks 3.2 with a long key.
+        scA = await msA.accept()
+        await drainStartupMessage(scA)
+        await sendBytes(scA, buildNegotiateProtocolVersion(196608))
+        await sendFullHandshake(scA, pid = aPid, secretKey = aSecret)
         # Connection 2: the failover target. reconnectInPlace dials A (refused,
         # listener closed below) then B, which answers with a distinct key.
-        scB = await acceptAndReady(msB, pid = bPid, secretKey = bSecret)
+        scB = await msB.accept()
+        await drainStartupMessage(scB)
+        var resp = buildAuthOk()
+        resp.add(buildBackendKeyData(bPid, bKey))
+        resp.add(buildReadyForQuery('I'))
+        await sendBytes(scB, resp)
 
       let serverFut = serverHandler()
-      let conn = await connect(failoverConfig(msA.port, msB.port))
+      var cfg = failoverConfig(msA.port, msB.port)
+      cfg.maxProtocolVersion = pv32
+      let conn = await connect(cfg)
       # Landed on the first host A.
       initialPort = conn.port
+      initialVersion = conn.protocolVersion
 
       # Take A down so the reconnect's dial to A is refused and failover moves
       # to B. Closing the listener leaves the already-accepted scA untouched.
@@ -271,7 +290,8 @@ suite "reconnectInPlace host/port failover":
       finalHostIsLoopback = conn.host == "127.0.0.1"
       finalPort = conn.port
       finalPid = conn.pid
-      finalSecret = conn.secretKey
+      finalKeyIsB = conn.cancelKey == bKey
+      finalVersion = conn.protocolVersion
 
       await serverFut
       try:
@@ -294,7 +314,9 @@ suite "reconnectInPlace host/port failover":
     # pid/secretKey track the new backend (true even pre-fix); asserting them
     # pins down that the transport genuinely moved to B.
     check finalPid == bPid
-    check finalSecret == bSecret
+    check initialVersion == pv30
+    check finalKeyIsB
+    check finalVersion == pv32
     # The fix: host/port copied from newConn, so they point at B — the host
     # cancel() will dial. Pre-fix, finalPort stays at portA (the dead host).
     check finalHostIsLoopback
