@@ -3,7 +3,7 @@
 ## PG-less pure part plus a mock-server round trip for
 ## `simpleExec` / `simpleQuery` / `ping`.
 
-import std/[unittest, strutils, importutils]
+import std/[unittest, importutils]
 from std/times import DateTime, Month, dateTime, utc, `==`
 
 import ../async_postgres/[async_backend, pg_connection, pg_protocol, pg_types]
@@ -18,15 +18,25 @@ suite "simple_query: quoting":
   test "quoteIdentifier doubles embedded quotes":
     check quoteIdentifier("abc") == "\"abc\""
     check quoteIdentifier("a\"b") == "\"a\"\"b\""
+    check quoteIdentifier("my table") == "\"my table\""
+    check quoteIdentifier("") == "\"\""
 
   test "quoteIdentifier rejects NUL":
     expect ValueError:
       discard quoteIdentifier("a\0b")
 
-  test "quoteLiteral handles quotes and backslashes":
-    check quoteLiteral("o'clock") == "'o''clock'"
-    check quoteLiteral("a\\b").startsWith(" E'")
+  test "quoteLiteral doubles embedded quotes":
     check quoteLiteral("plain") == "'plain'"
+    check quoteLiteral("o'clock") == "'o''clock'"
+    check quoteLiteral("") == "''"
+    check quoteLiteral("x'); DROP TABLE t; --") == "'x''); DROP TABLE t; --'"
+
+  test "backslash switches to E'' form with the backslash doubled":
+    # Plain quoting would let this escape the literal under
+    # standard_conforming_strings = off. The leading space keeps the E from
+    # merging into a preceding identifier or numeric constant.
+    check quoteLiteral("a\\b") == " E'a\\\\b'"
+    check quoteLiteral("\\'; DROP TABLE t; --") == " E'\\\\''; DROP TABLE t; --'"
 
   test "quoteLiteral rejects NUL":
     expect ValueError:
