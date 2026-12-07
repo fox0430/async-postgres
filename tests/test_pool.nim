@@ -2193,6 +2193,7 @@ suite "Pool close":
       discard waitFor pool.query("SELECT 1")
     check pool.pendingOps.len == 0
 
+suite "Pipelined pendingOps queue":
   test "pipelined pendingOps respects maxWaiters":
     # Regression: the pipelined enqueue path used to bypass maxWaiters, so a
     # configured bound only protected acquire waiters.
@@ -5664,7 +5665,7 @@ suite "Connect refusals":
 
     waitFor t()
 
-suite "Pool broken connection handling (integration)":
+suite "Pool broken connection handling":
   test "query failure from server close transitions conn to csClosed and release discards it":
     # End-to-end: a live pool connection that dies mid-query should surface as
     # csClosed, so release() retires it instead of returning it to idle.

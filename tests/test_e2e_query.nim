@@ -406,3 +406,32 @@ suite "E2E: encode-time exception leaves connection usable":
       await conn.close()
 
     waitFor t()
+
+suite "E2E: exec with PgParamInline":
+  test "exec: PgParamInline overload roundtrip":
+    proc t() {.async.} =
+      let conn = await connect(plainConfig())
+      discard await conn.exec("DROP TABLE IF EXISTS test_exec_inline")
+      discard
+        await conn.exec("CREATE TABLE test_exec_inline (id serial PRIMARY KEY, v int)")
+
+      # Multi-value INSERT (the benchmark workload): 100 params in one exec.
+      var sql = "INSERT INTO test_exec_inline (v) VALUES "
+      var params = newSeqOfCap[PgParamInline](100)
+      for j in 0 ..< 100:
+        if j > 0:
+          sql.add ","
+        sql.add "($" & $(j + 1) & ")"
+        params.add j.int32.toPgParamInline
+      let cr = await conn.exec(sql, params)
+      doAssert cr.affectedRows == 100
+
+      let qr =
+        await conn.query("SELECT count(*)::int4, max(v)::int4 FROM test_exec_inline")
+      doAssert qr.rows[0].getStr(0) == "100"
+      doAssert qr.rows[0].getStr(1) == "99"
+
+      discard await conn.exec("DROP TABLE test_exec_inline")
+      await conn.close()
+
+    waitFor t()
