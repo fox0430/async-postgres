@@ -43,6 +43,12 @@ proc raising(): CredentialsProvider =
   makeCredentialsProvider:
     raise newException(PgConfigError, "no region configured")
 
+proc cancelling(): CredentialsProvider =
+  ## Raise a `CancelledError` of the provider's own, e.g. from a token fetch
+  ## that another task cancelled.
+  makeCredentialsProvider:
+    raise newException(CancelledError, "token fetch cancelled")
+
 proc providerConfig(port: int, provider: CredentialsProvider): ConnConfig =
   ConnConfig(
     host: "127.0.0.1",
@@ -309,6 +315,25 @@ suite "credentialsProvider: failures":
     check err.attempts[0].parent of PgConfigError
     check retryAdvice(err) == raUnclear
     check not isLastingRefusal(err)
+
+  test "a provider's own CancelledError fails the host like any other":
+    let err = waitFor connectError(providerConfig(waitFor closedPort(), cancelling()))
+    check err != nil
+    # chronos replaces the message of a `CancelledError` raised in an async body.
+    check "credentialsProvider failed: " in err.msg
+    check err.attempts[0].parent of CancelledError
+    check retryAdvice(err) == raUnclear
+
+  when hasChronos:
+    test "cancelling connect cancels a pending provider call":
+      proc testBody(): Future[bool] {.async.} =
+        let gate = newFuture[void]("gate")
+        let fut = connect(providerConfig(await closedPort(), gated(gate)))
+        await sleepAsync(milliseconds(10))
+        await cancelAndWaitPumped(fut)
+        result = fut.cancelled() and gate.cancelled()
+
+      check waitFor testBody()
 
   test "an empty password or a zero byte fails before the dial":
     for (creds, reason) in [

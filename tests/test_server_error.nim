@@ -1167,6 +1167,20 @@ suite "isTransientError":
     check retryAdvice(hosts(lost, badPassword)) == raUnclear
     check retryAdvice((ref PgConfigError)(msg: "cert")) == raStop
 
+  test "a cancellation or an oversized message is a stop":
+    # Neither is a refusal or transient: a retry repeats the same outcome.
+    let cancelled = (ref CancelledError)(msg: "cancelled")
+    let tooLarge = (ref PgMessageTooLargeError)(msg: "too large")
+    for e in [(ref CatchableError)(cancelled), tooLarge]:
+      check retryAdvice(e) == raStop
+      check not isTransientError(e)
+      check not isLastingRefusal(e)
+    # A startup or password message past Int32 fails every host the same way.
+    check retryAdvice(newPoolError(pekConnectFailed, "failed", tooLarge)) == raStop
+    let lost = (ref PgUnavailableError)(msg: "lost")
+    check retryAdvice(hosts(lost, tooLarge)) == raStop
+    check retryAdvice(summing(lost, tooLarge)) == raStop
+
   test "a 28P01 answering a provider's credentials is no refusal":
     # The provider's next call may return a valid token.
     proc provided(sqlState: string): ref PgConnectionError =

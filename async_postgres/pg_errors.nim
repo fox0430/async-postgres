@@ -19,10 +19,12 @@
 ## - ``raRetry``: a later attempt with the same config may succeed (a lost
 ##   connection, a timeout, a transient SQLSTATE such as ``40001``).
 ##   ``isTransientError`` is this case alone.
-## - ``raStop``: no attempt can succeed until something outside the process
-##   changes: a ``PgConfigError``, a closed pool, or a refusal
-##   (``isLastingRefusal``: a startup answered with ``28P01``, ``3D000`` or
-##   ``42501``; ``28P01`` only for a fixed password).
+## - ``raStop``: repeating the same call cannot help: a ``PgConfigError``, a
+##   closed pool, a refusal (``isLastingRefusal``: a startup answered with
+##   ``28P01``, ``3D000`` or ``42501``; ``28P01`` only for a fixed password),
+##   a ``CancelledError`` (normally the caller giving up; propagate it) or a
+##   ``PgMessageTooLargeError``.
+##   Other encode failures (a NUL in a text parameter, ...) stay ``raUnclear``.
 ## - ``raUnclear``: neither established (a ``PgProtocolError``, a
 ##   ``PgSecurityError``, ...): retry within a budget.
 ##
@@ -31,7 +33,7 @@
 ## ``conn.state``). Cap retries regardless: a mistyped host name or a server
 ## that stays down is transient too.
 
-from async_backend import AsyncTimeoutError
+from async_backend import AsyncTimeoutError, CancelledError
 
 type
   ErrorField* = object
@@ -397,8 +399,9 @@ type RetryAdvice* = enum
   raRetry ## A later attempt with the same config may succeed.
   raUnclear ## Neither known to clear nor known to be permanent: retry within a budget.
   raStop
-    ## Retrying cannot succeed until something outside the process changes: a
-    ## config fault, a closed pool, or a refusal (see `isLastingRefusal`).
+    ## Repeating the same call cannot help: a config fault, a closed pool, a
+    ## refusal (see `isLastingRefusal`), a ``CancelledError`` (the caller gave
+    ## up) or a ``PgMessageTooLargeError`` (the same data never fits).
 
 type Verdict = enum
   ## `RetryAdvice` with `raStop` split by cause.
@@ -408,7 +411,9 @@ type Verdict = enum
     ## A server's answer that is not transient: unclear, but a transient
     ## failure of another leg to the same server does not outweigh it.
   vRefused ## A server refused the session.
-  vHopeless ## A config fault or a closed pool: no server-side change clears it.
+  vHopeless
+    ## A config fault, a closed pool, a cancellation or an oversized message: no
+    ## server-side change clears it.
 
 func verdict(e: ref CatchableError): Verdict {.raises: [], gcsafe.} =
   if e == nil:
@@ -434,6 +439,9 @@ func verdict(e: ref CatchableError): Verdict {.raises: [], gcsafe.} =
   elif e of PgConfigError:
     # A cert that will not load, contradicting sslmode options: permanent.
     vHopeless
+  elif e of PgMessageTooLargeError:
+    # The caller's data decides the size: every attempt builds the same message.
+    vHopeless
   elif e of PgQueryError:
     let qe = (ref PgQueryError)(e)
     if qe.sqlState == SqlStateInFailedSqlTransaction and qe.parent of PgQueryError:
@@ -450,7 +458,8 @@ func verdict(e: ref CatchableError): Verdict {.raises: [], gcsafe.} =
       for a in ce.attempts:
         case verdict(a)
         of vHopeless:
-          # The config every attempt shares is at fault.
+          # No attempt can clear this: a config fault, a cancellation, or an
+          # oversized message.
           return vHopeless
         of vRefused:
           inc refused
@@ -488,6 +497,9 @@ func verdict(e: ref CatchableError): Verdict {.raises: [], gcsafe.} =
       verdict(e.catchableParent)
     else:
       if e of PgUnavailableError or e of PgTimeoutError: vRetry else: vUnclear
+  elif e of CancelledError:
+    # Normally the caller giving up; propagate it rather than retry.
+    vHopeless
   else:
     # `connect` surfaces a single host's `connectTimeout` as is.
     if e of AsyncTimeoutError: vRetry else: vUnclear
