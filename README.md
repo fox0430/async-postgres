@@ -119,8 +119,9 @@ waitFor main()
   not carry over, and it can give up (watch `onListenError`).
 - **Retry classification** — `retryAdvice(err)` returns `raRetry`, `raStop` or
   `raUnclear` for any failure. A config fault raises `PgConfigError`, not a
-  `PgConnectionError`, so reconnect loops do not retry it; `raRetry` still
-  does not make replaying a `COMMIT` safe.
+  `PgConnectionError`, so reconnect loops do not retry it; a cancellation and
+  an oversized message are `raStop` too. `raRetry` still does not make
+  replaying a `COMMIT` safe.
 
 See [pg_pool](https://fox0430.github.io/async-postgres/async_postgres/pg_pool.html),
 [pg_errors](https://fox0430.github.io/async-postgres/async_postgres/pg_errors.html)

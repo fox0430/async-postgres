@@ -531,15 +531,26 @@ proc provideCredentials(
     config: ConnConfig, entry: HostEntry
 ): Future[AuthCreds] {.async.} =
   ## ``credentialsProvider``'s credentials for ``entry``. A failure is a
-  ## ``PgConnectionError``, never a config fault, whatever the provider raised.
+  ## ``PgConnectionError``, never a config fault, whatever the provider raised:
+  ## a ``CancelledError`` passes through only when this call was cancelled.
   var got: ConnCredentials
+  var cancelledHere = false
   try:
-    got = await config.credentialsProvider(
-      CredentialsRequest(host: entry, user: config.user)
-    )
-  except CancelledError as e:
-    raise e
+    let pending =
+      config.credentialsProvider(CredentialsRequest(host: entry, user: config.user))
+    when hasChronos:
+      # `race` keeps our cancellation off `pending`, telling it apart from a
+      # `CancelledError` the provider raised on its own.
+      try:
+        discard await race(FutureBase(pending))
+      except CancelledError as e:
+        cancelledHere = true
+        await cancelAndWaitPumped(pending)
+        raise e
+    got = await pending
   except CatchableError as e:
+    if cancelledHere:
+      raise e
     raise newException(
       PgConnectionError, "credentialsProvider failed: " & oneLine(e.msg), e
     )
