@@ -5,7 +5,7 @@ Async PostgreSQL client in Nim.
 ## Features
 
 ### Protocol & Connection
-- PostgreSQL wire protocol v3
+- PostgreSQL wire protocol v3 (3.0 by default; 3.2 via `max_protocol_version` / `ConnConfig.maxProtocolVersion` for PostgreSQL 18+)
 - Simple Query and Extended Query Protocol
 - Pipeline mode — batch multiple operations in a single network round trip
 - Connection pooling with health checks, a session reset on each release, and an `afterConnect` hook
