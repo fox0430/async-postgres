@@ -473,6 +473,10 @@ proc hostConfig(config: ConnConfig, entry: HostEntry, validated = false): ConnCo
     # conflict has to fail here, before any dial.
     validateDirectSslCompatible(result)
   validateSecurityConfig(result, overTcp = not isUnixSocket(entry.dialAddr))
+  when hasTls:
+    if not isUnixSocket(entry.dialAddr):
+      # Before the dial; `negotiateSSL` repeats it for direct callers.
+      validateVerifyFullHost(result, entry.effectiveHost)
 
   if entry.hostaddr.len > 0 and entry.hostaddr[0] == '/':
     # `hostaddr` is a numeric IP (libpq forces TCP/IP whenever it is

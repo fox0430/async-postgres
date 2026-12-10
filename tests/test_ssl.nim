@@ -606,12 +606,13 @@ suite "SSL negotiation - pre-TLS byte injection":
 
 proc connectBeforeSsl(
     config: ConnConfig, direct = false
-): tuple[err: ref CatchableError, sslRequestSeen: bool] =
+): tuple[err: ref CatchableError, sslRequestSeen, dialed: bool] =
   ## Connect `config` to a mock server, which replaces its ports, for configs
   ## expected to fail before any TLS I/O. `direct` dials via `connectToHost`
   ## with an entry taken from the scalars as is, bypassing `getHosts`.
   var err: ref CatchableError
   var sslRequestSeen = false
+  var dialed = false
 
   proc testBody() {.async.} =
     let ms = startMockServer()
@@ -619,6 +620,7 @@ proc connectBeforeSsl(
     proc serverHandler() {.async.} =
       try:
         let st = await ms.accept()
+        dialed = true
         try:
           discard await readN(st, 8)
           sslRequestSeen = true
@@ -654,7 +656,7 @@ proc connectBeforeSsl(
       discard
 
   waitFor testBody()
-  (err, sslRequestSeen)
+  (err, sslRequestSeen, dialed)
 
 suite "SSL negotiation - verified sslmodes fail before I/O":
   test "a verified sslmode without sslRootCert fails closed":
@@ -662,7 +664,7 @@ suite "SSL negotiation - verified sslmodes fail before I/O":
     # check under verify-ca).
     for mode in [sslVerifyCa, sslVerifyFull]:
       checkpoint $mode
-      let (err, sslRequestSeen) = connectBeforeSsl(
+      let (err, sslRequestSeen, _) = connectBeforeSsl(
         ConnConfig(host: "127.0.0.1", user: "test", database: "test", sslMode: mode)
       )
       require err != nil
@@ -714,11 +716,54 @@ suite "SSL negotiation - verified sslmodes fail before I/O":
     ]
     for (label, cfg, direct) in cases:
       checkpoint label
-      let (err, sslRequestSeen) = connectBeforeSsl(cfg, direct)
+      let (err, _, dialed) = connectBeforeSsl(cfg, direct)
       require err != nil
       check err of PgSecurityError
       check "host name must be specified" in err.msg
-      check not sslRequestSeen
+      check not dialed
+
+  test "sslVerifyFull refuses a host name starting with '.' before dialing":
+    # OpenSSL and BearSSL would both let `*.full.example` match `.full.example`.
+    for direct in [false, true]:
+      checkpoint "direct: " & $direct
+      let (err, _, dialed) = connectBeforeSsl(
+        ConnConfig(
+          host: ".full.example",
+          hostaddr: "127.0.0.1",
+          user: "test",
+          database: "test",
+          sslMode: sslVerifyFull,
+          sslRootCert: readCert("ca.crt"),
+        ),
+        direct,
+      )
+      require err != nil
+      check err of PgSecurityError
+      check "must not start with '.'" in err.msg
+      check not dialed
+
+  test "negotiateSSL refuses a verify-full host name starting with '.'":
+    # Direct callers bypass `connect`'s pre-dial check.
+    var refused = false
+
+    proc t() {.async.} =
+      var conn = PgConnection()
+      conn.state = csReady
+      let config = ConnConfig(
+        host: "127.0.0.1",
+        port: 1,
+        user: "test",
+        database: "test",
+        sslMode: sslVerifyFull,
+        sslRootCert: readCert("ca.crt"),
+      )
+      try:
+        await negotiateSSL(conn, config, ".full.example")
+      except PgSecurityError as e:
+        refused = "must not start with '.'" in e.msg
+
+    waitFor t()
+    check refused
 
 suite "initConnConfig client certificate validation":
   test "sslCert without sslKey is rejected":
@@ -1980,11 +2025,13 @@ when hasAsyncDispatch and defined(ssl):
     ): cint {.cdecl, gcsafe, raises: [].}
     X509GetHostFn =
       proc(param: pointer, idx: cint): cstring {.cdecl, gcsafe, raises: [].}
+    X509GetHostflagsFn = proc(param: pointer): cuint {.cdecl, gcsafe, raises: [].}
 
   var
     x509CheckIpAscFn: X509CheckIpAscFn
     x509CheckHostFn: X509CheckHostFn
     x509GetHostFn: X509GetHostFn
+    x509GetHostflagsFn: X509GetHostflagsFn
     x509TestSymsResolved: bool
 
   proc resolveX509TestSyms() =
@@ -1995,6 +2042,8 @@ when hasAsyncDispatch and defined(ssl):
       x509CheckIpAscFn = cast[X509CheckIpAscFn](symAddr(lib, "X509_check_ip_asc"))
       x509CheckHostFn = cast[X509CheckHostFn](symAddr(lib, "X509_check_host"))
       x509GetHostFn = cast[X509GetHostFn](symAddr(lib, "X509_VERIFY_PARAM_get0_host"))
+      x509GetHostflagsFn =
+        cast[X509GetHostflagsFn](symAddr(lib, "X509_VERIFY_PARAM_get_hostflags"))
     x509TestSymsResolved = true
 
   proc dnsMatches(cert: PX509, name: string): bool =
@@ -2031,7 +2080,8 @@ when hasAsyncDispatch and defined(ssl):
   suite "SSL verify-full - enforceVerifyFullIdentity (OpenSSL backend)":
     test "installs the DNS host on the SSL handle":
       resolveX509TestSyms()
-      if x509GetHostFn == nil or sslGet0Param == nil or sslSet1Host == nil:
+      if x509GetHostFn == nil or x509GetHostflagsFn == nil or sslGet0Param == nil or
+          sslSet1Host == nil or x509VerifyParamSetHostflags == nil:
         skip()
       else:
         let ctx = newContext(verifyMode = CVerifyNone)
@@ -2040,6 +2090,8 @@ when hasAsyncDispatch and defined(ssl):
         try:
           enforceVerifyFullIdentity(ssl, "db.example.com")
           check $x509GetHostFn(sslGet0Param(ssl), 0.cint) == "db.example.com"
+          const noPartialWildcards = 0x4'u32 # X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS
+          check (x509GetHostflagsFn(sslGet0Param(ssl)) and noPartialWildcards) != 0
         finally:
           SSL_free(ssl)
 
@@ -3119,7 +3171,7 @@ suite "sslrootcert=system config validation":
 
   test "a hand-built config with a weak sslmode fails before I/O":
     for direct in [false, true]:
-      let (err, sslRequestSeen) = connectBeforeSsl(
+      let (err, sslRequestSeen, _) = connectBeforeSsl(
         ConnConfig(
           host: "localhost",
           hostaddr: "127.0.0.1",
@@ -3201,7 +3253,9 @@ when hasChronos:
     await closeClient(st)
 
 elif hasAsyncDispatch:
-  proc serveTlsStartup(ms: MockServer, hangUp = false) {.async.} =
+  proc serveTlsStartup(
+      ms: MockServer, hangUp = false, certFile = "server.crt"
+  ) {.async.} =
     ## As the chronos one, with OpenSSL.
     let st = await ms.accept()
     try:
@@ -3209,7 +3263,7 @@ elif hasAsyncDispatch:
       await sendBytes(st, @[byte('S')])
       let ctx = newContext(
         verifyMode = CVerifyNone,
-        certFile = CertDir / "server.crt",
+        certFile = CertDir / certFile,
         keyFile = CertDir / "server.key",
       )
       wrapConnectedSocket(ctx, st, handshakeAsServer)
@@ -3321,12 +3375,93 @@ suite "protocol version hint over TLS":
     checkpoint cause.msg
     check "a server or pooler that predates protocol negotiation" in cause.msg
 
+proc connectVerifyFull(host, certFile, rootFile: string): ref CatchableError =
+  ## verify-full to `host` (dialed at 127.0.0.1) trusting `rootFile`, the
+  ## server presenting `certFile`.
+  doAssert ensureTestCerts(),
+    "test certificates missing; install openssl and run `bash tests/gen_certs.sh`"
+  var res: ref CatchableError
+
+  proc body(ms: MockServer, serverFut: Future[void]) {.async.} =
+    let config = ConnConfig(
+      host: host,
+      hostaddr: "127.0.0.1",
+      port: ms.port,
+      user: "test",
+      database: "test",
+      sslMode: sslVerifyFull,
+      sslRootCert: readCert(rootFile),
+      connectTimeout: seconds(5),
+    )
+    try:
+      let conn = await connect(config)
+      await conn.close()
+    except CatchableError as e:
+      res = e
+    finally:
+      await serverFut.wait(seconds(5))
+      await closeServer(ms)
+
+  when hasChronos:
+    proc testBody(key: TLSPrivateKey, cert: TLSCertificate) {.async.} =
+      let ms = startMockServer()
+      await body(ms, serveTlsStartup(ms, key, cert))
+
+    waitFor testBody(
+      loadPrivateKey(readCert("server.key")), loadCertificate(readCert(certFile))
+    )
+  else:
+    proc testBody() {.async.} =
+      let ms = startMockServer()
+      await body(ms, serveTlsStartup(ms, certFile = certFile))
+
+    waitFor testBody()
+  res
+
+proc canVerifyHostnames(): bool =
+  ## Without these symbols verify-full by hostname fails closed.
+  when hasChronos:
+    true
+  else:
+    sslSet1Host != nil and sslGet0Param != nil and x509VerifyParamSetHostflags != nil
+
 proc canVerifySystemRoots(): bool =
   ## Apple's system libssl lacks `SSL_set1_host`, so verify-full fails closed.
   when hasChronos:
     true
   else:
-    sslSet1Host != nil and sslCtxSetDefaultVerifyPaths != nil
+    canVerifyHostnames() and sslCtxSetDefaultVerifyPaths != nil
+
+suite "verify-full wildcard matching":
+  # `wildcard.crt` carries `f*.partial.example` and `*.full.example`.
+  test "a wildcard covering the whole leftmost label matches":
+    let err = connectVerifyFull("foo.full.example", "wildcard.crt", "wildcard_ca.crt")
+    if canVerifyHostnames():
+      if err != nil:
+        checkpoint err.msg
+      check err == nil
+    else:
+      # Missing symbols must fail closed rather than skip the check.
+      require err != nil
+      checkpoint err.msg
+      check err of PgSecurityError
+      check "does not export" in err.msg
+
+  test "a partial-label wildcard does not match":
+    let err =
+      connectVerifyFull("foo.partial.example", "wildcard.crt", "wildcard_ca.crt")
+    require err != nil
+    checkpoint err.msg
+    check err of PgSecurityError
+    if canVerifyHostnames():
+      when hasChronos:
+        check "X509BadServerName" in err.msg
+      else:
+        # OpenSSL reports only "certificate verify failed"; the same chain
+        # verifying for the other name rules out a chain failure.
+        check "certificate verify failed" in err.msg
+        check connectVerifyFull("foo.full.example", "wildcard.crt", "wildcard_ca.crt") ==
+          nil
 
 suite "sslrootcert=system handshake":
   test "SSL_CERT_FILE's roots verify the server":

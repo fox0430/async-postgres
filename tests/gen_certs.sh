@@ -36,12 +36,16 @@ DERIVED=(
   ca.trusted.crt
   wrong_ca.rsa.key
   ec.key
+  wildcard_ca.crt
+  wildcard.crt
 )
 
 # DERIVED fixtures built from CORE files, stale once the core is rebuilt.
 CORE_DEPENDENT=(
   ca.trusted.crt
   wrong_ca.rsa.key
+  wildcard_ca.crt
+  wildcard.crt
 )
 
 all_present() {
@@ -149,8 +153,38 @@ if [[ ! -f "${CERT_DIR}/ec.key" ]]; then
   chmod 600 "${CERT_DIR}/ec.key"
 fi
 
+# --- Wildcard SANs on server.key: a partial label and a whole label ---
+# Signed by a CA of its own: ca.key may be absent where only ca.crt was kept
+# (e.g. certs copied from another checkout), and a new main CA would no longer
+# match the server's copy.
+if [[ ! -f "${CERT_DIR}/wildcard.crt" || ! -f "${CERT_DIR}/wildcard_ca.crt" ]]; then
+  openssl req -new -x509 -nodes \
+    -days 3650 \
+    -keyout "${CERT_DIR}/wildcard_ca.key" \
+    -out "${CERT_DIR}/wildcard_ca.crt" \
+    -subj "/CN=Wildcard Test CA" \
+    2>/dev/null
+  openssl req -new -key "${CERT_DIR}/server.key" \
+    -out "${CERT_DIR}/wildcard.csr" \
+    -subj "/CN=wildcard" \
+    2>/dev/null
+  printf "subjectAltName=DNS:f*.partial.example,DNS:*.full.example\n" \
+    >"${CERT_DIR}/wildcard.ext"
+  openssl x509 -req \
+    -in "${CERT_DIR}/wildcard.csr" \
+    -CA "${CERT_DIR}/wildcard_ca.crt" \
+    -CAkey "${CERT_DIR}/wildcard_ca.key" \
+    -CAcreateserial \
+    -days 3650 \
+    -out "${CERT_DIR}/wildcard.crt" \
+    -extfile "${CERT_DIR}/wildcard.ext" \
+    2>/dev/null
+fi
+
 # Clean up intermediates
-rm -f "${CERT_DIR}/server.csr" "${CERT_DIR}/server.ext" "${CERT_DIR}/ca.srl"
+rm -f "${CERT_DIR}/server.csr" "${CERT_DIR}/server.ext" "${CERT_DIR}/ca.srl" \
+  "${CERT_DIR}/wildcard.csr" "${CERT_DIR}/wildcard.ext" \
+  "${CERT_DIR}/wildcard_ca.key" "${CERT_DIR}/wildcard_ca.srl"
 
 echo "Certificates generated in ${CERT_DIR}:"
 ls -la "${CERT_DIR}"

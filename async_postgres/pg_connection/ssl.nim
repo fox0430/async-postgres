@@ -118,6 +118,8 @@ when hasAsyncDispatch and defined(ssl):
     SslGet0ParamFn = proc(ssl: SslPtr): pointer {.cdecl, gcsafe, raises: [].}
     X509SetIpAscFn =
       proc(param: pointer, ipasc: cstring): cint {.cdecl, gcsafe, raises: [].}
+    X509SetHostflagsFn =
+      proc(param: pointer, flags: cuint) {.cdecl, gcsafe, raises: [].}
     SslGetBioFn = proc(ssl: SslPtr): BIO {.cdecl, gcsafe, raises: [].}
     SslGet0AlpnSelectedFn =
       proc(ssl: SslPtr, data: ptr pointer, len: ptr cuint) {.cdecl, gcsafe, raises: [].}
@@ -155,6 +157,9 @@ when hasAsyncDispatch and defined(ssl):
     sslGet0Param = cast[SslGet0ParamFn](resolveSym(sslDynlib, "SSL_get0_param"))
     x509VerifyParamSet1IpAsc =
       cast[X509SetIpAscFn](resolveSym(utilDynlib, "X509_VERIFY_PARAM_set1_ip_asc"))
+    x509VerifyParamSetHostflags = cast[X509SetHostflagsFn](resolveSym(
+      utilDynlib, "X509_VERIFY_PARAM_set_hostflags"
+    ))
     sslGetRbio = cast[SslGetBioFn](resolveSym(sslDynlib, "SSL_get_rbio"))
     sslGetWbio = cast[SslGetBioFn](resolveSym(sslDynlib, "SSL_get_wbio"))
     sslGet0AlpnSelected =
@@ -312,6 +317,8 @@ when hasAsyncDispatch and defined(ssl):
     result = newString(protoLen.int)
     copyMem(addr result[0], protoPtr, protoLen.int)
 
+  const X509CheckFlagNoPartialWildcards = 0x4'u32 # X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS
+
   proc enforceVerifyFullIdentity(sslHandle: SslPtr, host: string) =
     ## Enforce cert identity check for verify-full. Raises if not installable.
     let ipHost = normalizeIpLiteralHost(host)
@@ -337,6 +344,25 @@ when hasAsyncDispatch and defined(ssl):
             "sslmode=verify-full: libssl does not export SSL_set1_host; " &
               "cannot verify " & host,
           )
+        if sslGet0Param == nil:
+          raise newException(
+            PgSecurityError,
+            "sslmode=verify-full: libssl does not export SSL_get0_param; " &
+              "cannot verify " & host,
+          )
+        if x509VerifyParamSetHostflags == nil:
+          raise newException(
+            PgSecurityError,
+            "sslmode=verify-full: libcrypto does not export " &
+              "X509_VERIFY_PARAM_set_hostflags; cannot verify " & host,
+          )
+        # OpenSSL otherwise lets `f*.example.com` match; libpq and BearSSL
+        # accept a wildcard only as the whole leftmost label. Unlike them,
+        # OpenSSL also rejects a wildcard with a single label after it
+        # (`*.internal`).
+        x509VerifyParamSetHostflags(
+          sslGet0Param(sslHandle), X509CheckFlagNoPartialWildcards
+        )
         sslSet1Host(sslHandle, host.cstring)
     if ok != 1:
       raise newException(
@@ -344,6 +370,29 @@ when hasAsyncDispatch and defined(ssl):
         "sslmode=verify-full: failed to set certificate verification identity for " &
           host,
       )
+
+proc validateVerifyFullHost*(
+    config: ConnConfig, sslHost: string
+) {.raises: [PgSecurityError].} =
+  ## Reject a ``verify-full`` name no certificate can be checked against.
+  ## A per-host error, not ``PgConfigError``, so it folds into the per-host
+  ## aggregate.
+  if config.sslMode != sslVerifyFull:
+    return
+  if sslHost.len == 0:
+    # hostaddr without host leaves no name to match (as in libpq), and so
+    # does hostaddr with 127.0.0.1 (see `effectiveHost`).
+    raise newException(
+      PgSecurityError, "A host name must be specified for a verified SSL connection"
+    )
+  if sslHost.startsWith('.'):
+    # OpenSSL reads a leading '.' as "any subdomain of" and BearSSL lets the
+    # empty label match `*`. Stricter than libpq, which accepts a certificate
+    # name equal to it: neither backend can be limited to that.
+    raise newException(
+      PgSecurityError,
+      "sslmode=verify-full: host name must not start with '.': " & sslHost,
+    )
 
 proc validateDirectSslCompatible*(config: ConnConfig) {.raises: [PgConfigError].} =
   ## Reject ``sslnegotiation=direct`` with weak ``sslmode``.
@@ -836,13 +885,7 @@ proc negotiateSSL*(conn: PgConnection, config: ConnConfig, sslHost: string) {.as
       warnStderr "pg_connection: client certificate will NOT be sent: this build has no TLS (compile with -d:ssl)"
     return
   else:
-    if config.sslMode == sslVerifyFull and sslHost.len == 0:
-      # hostaddr without host leaves no name to match (as in libpq), and so
-      # does hostaddr with 127.0.0.1 (see `effectiveHost`). A per-host
-      # error, not PgConfigError, so it folds into the per-host aggregate.
-      raise newException(
-        PgSecurityError, "A host name must be specified for a verified SSL connection"
-      )
+    validateVerifyFullHost(config, sslHost)
 
     if config.sslNegotiation == sslnDirect:
       await establishTls(conn, config, sslHost)
