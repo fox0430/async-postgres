@@ -24,6 +24,9 @@
 ## IP host, ``verify-full``    Verifies IP SANs (``PgSecurityError``   Refused with ``PgSecurityError``
 ##                             if OpenSSL lacks ``SSL_get0_param``     (dNSName SAN only)
 ##                             or ``X509_VERIFY_PARAM_set1_ip_asc``)
+## Single-label wildcard       ``*.internal`` does not match           Matches, as in libpq
+##                             ``db.internal`` under ``verify-full``
+##                             (``PgSecurityError``)
 ## SNI                         Every ``sslmode`` (except IP/empty      ``verify-full`` only; ``sslsni`` has
 ##                             host, a host name of 256 bytes or       no effect
 ##                             more, or ``sslsni=0``)
@@ -66,6 +69,15 @@
 ## SCRAM-SHA-256-PLUS to SCRAM-SHA-256 under ``channel_binding=prefer`` when
 ## the server certificate is unavailable (``require`` fails the connect on
 ## both).
+##
+## Under ``verify-full`` both backends take a wildcard only as the whole
+## leftmost label, as libpq does: ``*.example.com`` matches ``db.example.com``
+## but ``db*.example.com`` matches nothing. A host name starting with ``.`` is
+## refused with ``PgSecurityError`` before dialing; libpq would accept a
+## certificate name equal to it, which neither TLS library can be limited to.
+## On asyncdispatch, verifying a host name needs ``SSL_set1_host``,
+## ``SSL_get0_param`` and ``X509_VERIFY_PARAM_set_hostflags``; if any of them
+## is missing, the connect fails with ``PgSecurityError``.
 ##
 ## ``sslrootcert`` is checked under ``verify-ca`` / ``verify-full``, and under
 ## ``require`` when one is set, as in libpq; ``allow`` / ``prefer`` leave it

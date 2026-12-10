@@ -195,6 +195,7 @@ async_postgres/pg_connection/simple_query.nim	waitKeepingOutcome
 async_postgres/pg_connection/ssl.nim	negotiateSSL
 async_postgres/pg_connection/ssl.nim	sniName
 async_postgres/pg_connection/ssl.nim	validateDirectSslCompatible
+async_postgres/pg_connection/ssl.nim	validateVerifyFullHost
 async_postgres/pg_connection/types.nim	DefaultHost
 async_postgres/pg_connection/types.nim	DefaultNotifyMaxQueue
 async_postgres/pg_connection/types.nim	DefaultNotifyMaxQueueBytes
