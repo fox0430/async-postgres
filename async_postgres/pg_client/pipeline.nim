@@ -371,8 +371,7 @@ proc buildSendPhase(p: Pipeline, perOpSync: bool): seq[CachedStmt] =
     # Only the encoders raise these two, so the interleaved cache bookkeeping
     # is not blamed on the in-flight op.
     if encodingOp >= 0 and (e of PgTypeError or e of PgProtocolError):
-      e.msg =
-        "pipeline op #" & $encodingOp & " (" & p.ops[encodingOp].sql & "): " & e.msg
+      e.msg = "pipeline op #" & $encodingOp & ": " & e.msg
     raise e
 
 proc initPipelineResults(
@@ -502,6 +501,8 @@ proc executeImpl(p: Pipeline): Future[seq[PipelineResult]] {.async.} =
           of bmkErrorResponse:
             if queryError == nil:
               queryError = newPgQueryError(msg.errorFields)
+              if activeOpIdx < p.ops.len:
+                queryError.msg = "pipeline op #" & $activeOpIdx & ": " & queryError.msg
           of bmkReadyForQuery:
             conn.txStatus = msg.txStatus
             if conn.state != csClosed:
@@ -540,7 +541,9 @@ proc execute*(
   ## Execute all queued pipeline operations in a single round trip.
   ## The batch shares one Sync, so it runs as one implicit transaction: when
   ## an op fails, the backend skips the ops after it, rolls back the ones
-  ## before it, and the first `PgQueryError` is raised. Inside an explicit
+  ## before it, and the first `PgQueryError` is raised, its message prefixed
+  ## with ``pipeline op #N: `` (N from 0). An error raised at the implicit
+  ## commit (e.g. a deferred constraint) has no prefix. Inside an explicit
   ## transaction (an earlier `BEGIN`), that transaction is aborted instead
   ## and needs a `ROLLBACK`. Use `executeIsolated` for per-op outcomes.
   ## On timeout, the connection is retired (csClosed) unless the wire had

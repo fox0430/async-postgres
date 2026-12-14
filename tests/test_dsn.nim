@@ -2055,6 +2055,69 @@ suite "DSN parse failures omit secret content":
     check "ba%zzd" notin msg
     check "element #1" in msg
 
+  test "list errors locate the faulty element":
+    proc configError(body: proc()): string =
+      try:
+        body()
+      except PgConfigError as e:
+        result = e.msg
+
+    for (dsn, want) in [
+      ("host=h1,h2 port=5433,bogus", "Invalid port in DSN (element #1)"),
+      ("host=h1,h2 port=5433,70000", "Port out of range (1-65535) (element #1)"),
+      ("hostaddr=10.0.0.1,/tmp", "Invalid hostaddr (element #1):"),
+      ("require_auth=md5,,password", "Empty entry in require_auth list (element #1)"),
+      ("require_auth=md5,bogus", "Invalid require_auth method (element #1)"),
+      ("postgresql://h1,h2:bogus/db", "Invalid port in DSN (element #1)"),
+    ]:
+      let msg = configError(
+        proc() =
+          discard parseDsn(dsn)
+      )
+      check want in msg
+
+    # A lone value, or one port shared by every host, has no element to name.
+    for dsn in ["port=bogus", "host=h1,h2 port=bogus", "require_auth=bogus"]:
+      let msg = configError(
+        proc() =
+          discard parseDsn(dsn)
+      )
+      check msg.len > 0
+      check "element #" notin msg
+
+    let rawMsg = configError(
+      proc() =
+        discard initConnConfig(
+          hosts = @[HostEntry(host: "a", port: 5432), HostEntry(host: "b", port: 0)]
+        )
+    )
+    check "Port out of range (1-65535) (element #1)" in rawMsg
+    let rawAddrMsg = configError(
+      proc() =
+        discard initConnConfig(
+          hosts = @[
+            HostEntry(host: "a", port: 5432),
+            HostEntry(host: "db", hostaddr: "/tmp", port: 5432),
+          ]
+        )
+    )
+    check "Invalid hostaddr (element #1):" in rawAddrMsg
+
+    # A one-entry hosts list has no element to name either.
+    let loneMsg = configError(
+      proc() =
+        discard initConnConfig(hosts = @[HostEntry(host: "a", port: 0)])
+    )
+    check "Port out of range (1-65535)" in loneMsg
+    check "element #" notin loneMsg
+    let loneEmptyMsg = configError(
+      proc() =
+        discard initConnConfig(hosts = @[HostEntry(host: "", port: 5432)])
+    )
+    check "Empty host in config" in loneEmptyMsg
+    check "element #" notin loneEmptyMsg
+    check "host list" notin loneEmptyMsg
+
   test "malformed percent-encoding in database omits content":
     const secret = "SECRET-DB-XYZ"
     var msg = ""

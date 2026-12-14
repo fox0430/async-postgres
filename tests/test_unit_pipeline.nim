@@ -3,11 +3,16 @@
 ## PG-less: builder behavior (`newPipeline`/`reset`) plus `execute` and
 ## `executeIsolated` round trips.
 
-import std/unittest
+import std/[unittest, strutils, importutils]
 
 import ../async_postgres/[async_backend, pg_client, pg_connection]
 
+import ../async_postgres/pg_client/pipeline {.all.}
+
 import mock_pg_server
+
+privateAccess(Pipeline)
+privateAccess(PipelineOp)
 
 proc drainOnePipeline(client: MockClient, ops: int) {.async.} =
   # A 2-op pipeline sends Parse/Bind/Execute per op plus one Sync.
@@ -36,6 +41,39 @@ suite "pipeline: builder":
       p.addQuery("SELECT 2")
       p.reset()
       doAssert (await p.execute()).len == 0
+      await conn.close()
+      await serverFut
+      await ms.closeServer()
+
+    waitFor t()
+
+  test "an encoder error names the op without its SQL":
+    proc t() {.async.} =
+      let ms = startMockServer()
+      proc serve() {.async.} =
+        let client = await acceptAndReady(ms)
+        # The batch fails before anything is sent.
+        let (t, _) = await drainFrontendMessage(client)
+        doAssert t == 'X'
+        await closeClient(client)
+
+      let serverFut = serve()
+      let conn = await connect(mockConfig(ms.port))
+      let p = newPipeline(conn)
+      p.addExec("SELECT 1")
+      p.addQuery("SELECT 'hunter2'")
+      # Add-time validation mirrors the encoders, so slip the NUL in afterwards
+      # to reach the send-phase path.
+      p.ops[1].sql = "SELECT 'hunter2\0'"
+      var msg = ""
+      try:
+        discard await p.execute()
+      except PgTypeError as e:
+        msg = e.msg
+      doAssert msg.startsWith("pipeline op #1: "), msg
+      doAssert "embedded NUL" in msg, msg
+      # The SQL may embed secrets, so it stays out of the message.
+      doAssert "hunter2" notin msg, msg
       await conn.close()
       await serverFut
       await ms.closeServer()

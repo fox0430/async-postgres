@@ -60,7 +60,7 @@ proc parseSslNegotiation(s: string): SslNegotiation =
   else:
     raise newException(PgConfigError, "Invalid sslnegotiation (len=" & $s.len & ")")
 
-proc parseAuthMethod(s: string): AuthMethod =
+proc parseAuthMethod(s: string, where = ""): AuthMethod =
   case s
   of "none":
     amNone
@@ -73,8 +73,9 @@ proc parseAuthMethod(s: string): AuthMethod =
   of "scram-sha-256-plus":
     amScramSha256Plus
   else:
-    raise
-      newException(PgConfigError, "Invalid require_auth method (len=" & $s.len & ")")
+    raise newException(
+      PgConfigError, "Invalid require_auth method" & where & " (len=" & $s.len & ")"
+    )
 
 proc parseRequireAuth(s: string): set[AuthMethod] =
   ## Parse a comma-separated list of auth method names into a set
@@ -82,13 +83,20 @@ proc parseRequireAuth(s: string): set[AuthMethod] =
   ## Empty input returns the empty set (allow any).
   if s.len == 0:
     return {}
-  for raw in s.split(','):
+  let entries = s.split(',')
+  for i, raw in entries:
     let tok = raw.strip()
+    let where =
+      if entries.len > 1:
+        " (element #" & $i & ")"
+      else:
+        ""
     if tok.len == 0:
       raise newException(
-        PgConfigError, "Empty entry in require_auth list (len=" & $s.len & ")"
+        PgConfigError,
+        "Empty entry in require_auth list" & where & " (len=" & $s.len & ")",
       )
-    result.incl(parseAuthMethod(tok))
+    result.incl(parseAuthMethod(tok, where))
 
 proc parseTargetSessionAttrs(s: string): TargetSessionAttrs =
   case s
@@ -139,15 +147,18 @@ proc parseDsnInt(val, label: string, cInt = true): int =
     raise newException(PgConfigError, "Invalid " & label & " (len=" & $val.len & ")")
   n.get
 
-proc parsePort(s: string): int =
+proc parsePort(s: string, where = ""): int =
   ## libpq's integer rules (`+5432` is taken too), in 1–65535.
   let n = parseLibpqInt(s, cInt = false)
   if n.isNone:
-    raise newException(PgConfigError, "Invalid port in DSN (len=" & $s.len & ")")
+    raise newException(
+      PgConfigError, "Invalid port in DSN" & where & " (len=" & $s.len & ")"
+    )
   result = n.get
   if result < 1 or result > 65535:
-    raise
-      newException(PgConfigError, "Port out of range (1-65535) (len=" & $s.len & ")")
+    raise newException(
+      PgConfigError, "Port out of range (1-65535)" & where & " (len=" & $s.len & ")"
+    )
 
 proc splitList(s: string): seq[string] =
   ## Comma-split a multi-host parameter; an empty string means "not provided".
@@ -230,13 +241,19 @@ proc buildHosts(
         addrList[i]
       else:
         ""
+    let where =
+      if count > 1:
+        " (element #" & $i & ")"
+      else:
+        ""
     if a.len > 0 and a[0] == '/':
       # `hostaddr` is a numeric IP (libpq forces TCP/IP whenever it is
       # non-empty). A '/' value would otherwise select AF_UNIX via `dialAddr`
       # and skip TLS entirely. Unix sockets stay available via `host`.
       raise newException(
           PgConfigError,
-          "Invalid hostaddr: must be a numeric IP address, not a Unix socket path (use host for Unix sockets) (len=" &
+          "Invalid hostaddr" & where &
+            ": must be a numeric IP address, not a Unix socket path (use host for Unix sockets) (len=" &
             $a.len & ")",
         )
         .withOrigin(origins.address)
@@ -248,7 +265,8 @@ proc buildHosts(
     var port = 5432
     if p.len > 0:
       try:
-        port = parsePort(p)
+        # A single port applies to every host, so only a per-host one is named.
+        port = parsePort(p, if ports.len > 1: where else: "")
       except PgConfigError as e:
         raise e.withOrigin(origins.port)
     result.add HostEntry(
@@ -1130,15 +1148,16 @@ proc validateConnConfig*(config: var ConnConfig) =
   if config.connectTimeout < ZeroDuration:
     config.connectTimeout = ZeroDuration
 
-  template checkPort(port: int) =
+  template checkPort(port: int, where: string) =
     if port < 1 or port > 65535:
-      raise newException(PgConfigError, "Port out of range (1-65535)")
+      raise newException(PgConfigError, "Port out of range (1-65535)" & where)
 
-  template checkHostaddr(a: string) =
+  template checkHostaddr(a: string, where: string) =
     if a.len > 0 and a[0] == '/':
       raise newException(
         PgConfigError,
-        "Invalid hostaddr: must be a numeric IP address, not a Unix socket path (use host for Unix sockets)",
+        "Invalid hostaddr" & where &
+          ": must be a numeric IP address, not a Unix socket path (use host for Unix sockets)",
       )
 
   template checkEmptyHost(h, a: string, where: string) =
@@ -1146,22 +1165,31 @@ proc validateConnConfig*(config: var ConnConfig) =
       raise newException(PgConfigError, "Empty host in config" & where)
 
   if config.hosts.len > 0:
+    let isList = config.hosts.len > 1
     for i in 0 ..< config.hosts.len:
+      let where =
+        if isList:
+          " (element #" & $i & ")"
+        else:
+          ""
       checkEmptyHost(
         config.hosts[i].host,
         config.hosts[i].hostaddr,
-        " host list (element #" & $i & ")",
+        if isList:
+          " host list" & where
+        else:
+          "",
       )
-      checkPort(config.hosts[i].port)
-      checkHostaddr(config.hosts[i].hostaddr)
+      checkPort(config.hosts[i].port, where)
+      checkHostaddr(config.hosts[i].hostaddr, where)
     # Keep scalar back-compat fields aligned with what ``getHosts`` will dial.
     config.host = config.hosts[0].displayHost
     config.hostaddr = config.hosts[0].hostaddr
     config.port = config.hosts[0].port
   else:
     checkEmptyHost(config.host, config.hostaddr, "")
-    checkPort(config.port)
-    checkHostaddr(config.hostaddr)
+    checkPort(config.port, "")
+    checkHostaddr(config.hostaddr, "")
 
   if config.keepAliveIdle < 0:
     raise newException(PgConfigError, "keepalives_idle must be non-negative")
