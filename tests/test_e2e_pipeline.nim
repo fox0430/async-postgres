@@ -1,4 +1,4 @@
-import std/[unittest, options, tables, importutils]
+import std/[unittest, options, tables, importutils, strutils]
 
 import ../async_postgres/[async_backend, pg_types, pg_client, pg_pool, pg_connection]
 
@@ -186,6 +186,27 @@ suite "E2E: Pipeline":
       doAssert r2[0].queryResult.rows[0].getStr(0) == "9"
       doAssert conn.stmtCache.len == cacheLen
 
+      await conn.close()
+
+    waitFor t()
+
+  test "pipeline: execute names the failing op in the server error":
+    proc t() {.async.} =
+      let conn = await connect(plainConfig())
+      let p = newPipeline(conn)
+      p.addExec("SELECT 1")
+      p.addQuery("SELECT 2")
+      p.addExec("SELECT 1 / $1::int4", @[toPgParam(0'i32)])
+      p.addQuery("SELECT 3")
+      var msg, state = ""
+      try:
+        discard await p.execute()
+      except PgQueryError as e:
+        msg = e.msg
+        state = e.sqlState
+      doAssert state == "22012"
+      doAssert msg.startsWith("pipeline op #2: "), msg
+      doAssert "division by zero" in msg, msg
       await conn.close()
 
     waitFor t()
