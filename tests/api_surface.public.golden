@@ -486,6 +486,7 @@ async_postgres/pg_connection.nim	export types.ReconnectCallback
 async_postgres/pg_connection.nim	export types.RowCallback
 async_postgres/pg_connection.nim	export types.SslMode
 async_postgres/pg_connection.nim	export types.SslNegotiation
+async_postgres/pg_connection.nim	export types.SslProtocolVersion
 async_postgres/pg_connection.nim	export types.TargetSessionAttrs
 async_postgres/pg_connection.nim	export types.TraceAdvisoryUnlockFailedData
 async_postgres/pg_connection.nim	export types.TraceCleanupSkippedData
@@ -634,6 +635,8 @@ async_postgres/pg_connection/types.nim	ConnConfig.port
 async_postgres/pg_connection/types.nim	ConnConfig.requireAuth
 async_postgres/pg_connection/types.nim	ConnConfig.sslCert
 async_postgres/pg_connection/types.nim	ConnConfig.sslKey
+async_postgres/pg_connection/types.nim	ConnConfig.sslMaxProtocolVersion
+async_postgres/pg_connection/types.nim	ConnConfig.sslMinProtocolVersion
 async_postgres/pg_connection/types.nim	ConnConfig.sslMode
 async_postgres/pg_connection/types.nim	ConnConfig.sslNegotiation
 async_postgres/pg_connection/types.nim	ConnConfig.sslRootCert
@@ -729,6 +732,9 @@ async_postgres/pg_connection/types.nim	SslMode.sslVerifyFull
 async_postgres/pg_connection/types.nim	SslNegotiation
 async_postgres/pg_connection/types.nim	SslNegotiation.sslnDirect
 async_postgres/pg_connection/types.nim	SslNegotiation.sslnPostgres
+async_postgres/pg_connection/types.nim	SslProtocolVersion
+async_postgres/pg_connection/types.nim	SslProtocolVersion.sslTls12
+async_postgres/pg_connection/types.nim	SslProtocolVersion.sslTls13
 async_postgres/pg_connection/types.nim	TargetSessionAttrs
 async_postgres/pg_connection/types.nim	TargetSessionAttrs.tsaAny
 async_postgres/pg_connection/types.nim	TargetSessionAttrs.tsaPreferStandby

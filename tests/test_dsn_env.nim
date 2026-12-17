@@ -2,7 +2,7 @@
 ## file and the OS user, read through a fake `DsnEnv` so the process
 ## environment never matters.
 
-import std/[unittest, os, tempfiles, strutils, tables, importutils]
+import std/[unittest, os, tempfiles, strutils, tables, importutils, options]
 
 import ../async_postgres/[async_backend, pg_connection]
 import ../async_postgres/pg_connection/dsn {.all.}
@@ -233,7 +233,6 @@ suite "parseDsn: environment variables":
       ("PGSSLCRLDIR", "/crl"),
       ("PGREQUIREPEER", "postgres"),
       ("PGSSLCERTMODE", "require"),
-      ("PGSSLMINPROTOCOLVERSION", "TLSv1.3"),
       ("PGSSLMAXPROTOCOLVERSION", "TLSv1.1"),
       ("PGGSSENCMODE", "require"),
     ]:
@@ -241,23 +240,10 @@ suite "parseDsn: environment variables":
       check msg.startsWith(name & ": ")
       check "is not supported" in msg
 
-  test "a TLSv1.2 cap holds only where TLS 1.3 is never negotiated":
-    let env = fakeEnv({"PGSSLMAXPROTOCOLVERSION": "TLSv1.2"})
-    when hasChronos:
-      check parseDsnWith("host=h", env).extraParams.len == 0
-      check parseDsn("host=h ssl_max_protocol_version=TLSv1.2", environment = false).extraParams.len ==
-        0
-    else:
-      check "is not supported" in parseError("host=h", env)
-      check parseError("host=h ssl_max_protocol_version=TLSv1.2", DsnEnv()) ==
-        "ssl_max_protocol_version is not supported by this client"
-
   test "a libpq keyword whose value already holds is ignored":
     for (name, val) in [
       ("PGSSLCERTMODE", "allow"),
       ("PGSSLCERTMODE", "disable"),
-      ("PGSSLMINPROTOCOLVERSION", "TLSv1.2"),
-      ("PGSSLMAXPROTOCOLVERSION", "TLSv1.3"),
       ("PGGSSENCMODE", "disable"),
       ("PGGSSENCMODE", "prefer"),
       ("PGKRBSRVNAME", "postgres"),
@@ -876,7 +862,6 @@ suite "parseDsn: libpq keywords this client lacks, in the string":
       ("host=h sslcrl=/crl.pem", "sslcrl"),
       ("host=h requirepeer=postgres", "requirepeer"),
       ("postgresql://h/db?sslcertmode=require", "sslcertmode"),
-      ("host=h ssl_min_protocol_version=TLSv1.3", "ssl_min_protocol_version"),
       ("host=h gssencmode=require", "gssencmode"),
     ]:
       let msg = parseError(dsn, DsnEnv())
@@ -1345,6 +1330,179 @@ suite "parseDsn: protocol version":
       writeFile(file, "[a]\n_pq_.x=1\n")
       check parseError("service=a", fakeEnv({"PGSERVICEFILE": file})).startsWith(
         "service file \"" & file & "\", line 2: "
+      )
+
+suite "parseDsn: TLS protocol version":
+  test "libpq's names are read in any case":
+    for (dsn, minV, maxV) in [
+      ("host=h", none(SslProtocolVersion), none(SslProtocolVersion)),
+      (
+        "host=h ssl_max_protocol_version=TLSv1.2",
+        none(SslProtocolVersion),
+        some(sslTls12),
+      ),
+      (
+        "host=h ssl_max_protocol_version=tlsv1.3",
+        none(SslProtocolVersion),
+        some(sslTls13),
+      ),
+      (
+        "host=h ssl_min_protocol_version=TLSV1.2",
+        some(sslTls12),
+        none(SslProtocolVersion),
+      ),
+      (
+        "postgresql://h/db?ssl_max_protocol_version=TLSv1.2",
+        none(SslProtocolVersion),
+        some(sslTls12),
+      ),
+      # A minimum below TLS 1.2 is none: the TLS 1.2 floor holds anyway.
+      (
+        "host=h ssl_min_protocol_version=TLSv1",
+        none(SslProtocolVersion),
+        none(SslProtocolVersion),
+      ),
+      (
+        "host=h ssl_min_protocol_version=TLSv1.1",
+        none(SslProtocolVersion),
+        none(SslProtocolVersion),
+      ),
+      # An empty value is none and replaces an earlier one.
+      (
+        "host=h ssl_max_protocol_version=TLSv1.2 ssl_max_protocol_version=",
+        none(SslProtocolVersion),
+        none(SslProtocolVersion),
+      ),
+      (
+        "host=h ssl_min_protocol_version=TLSv1.2 ssl_min_protocol_version=",
+        none(SslProtocolVersion),
+        none(SslProtocolVersion),
+      ),
+    ]:
+      checkpoint dsn
+      let cfg = parseDsn(dsn, environment = false)
+      check cfg.sslMinProtocolVersion == minV
+      check cfg.sslMaxProtocolVersion == maxV
+      check cfg.extraParams.len == 0
+    check parseDsnWith("host=h", fakeEnv({"PGSSLMAXPROTOCOLVERSION": "TLSv1.2"})).sslMaxProtocolVersion ==
+      some(sslTls12)
+
+  test "only an empty minimum leaves openssl.cnf's in place":
+    for (dsn, keeps) in [
+      ("host=h", false),
+      ("host=h ssl_min_protocol_version=", true),
+      ("host=h ssl_min_protocol_version=TLSv1.2 ssl_min_protocol_version=", true),
+      ("host=h ssl_min_protocol_version='' ssl_min_protocol_version=TLSv1.2", false),
+      ("host=h ssl_min_protocol_version=TLSv1", false),
+      ("host=h ssl_max_protocol_version=", false),
+    ]:
+      checkpoint dsn
+      check parseDsn(dsn, environment = false).keepsLibSslMin == keeps
+
+  test "a TLS 1.3 minimum holds only where TLS 1.3 is spoken":
+    when hasChronos:
+      check parseError("host=h ssl_min_protocol_version=TLSv1.3", DsnEnv()) ==
+        "ssl_min_protocol_version TLSv1.3 is not supported by the chronos backend (TLS 1.2 only)"
+      check parseError("host=h", fakeEnv({"PGSSLMINPROTOCOLVERSION": "TLSv1.3"}))
+        .startsWith("PGSSLMINPROTOCOLVERSION: ")
+      # Only the minimum is to blame, not a valid maximum from elsewhere.
+      check parseError(
+        "host=h ssl_min_protocol_version=TLSv1.3",
+        fakeEnv({"PGSSLMAXPROTOCOLVERSION": "TLSv1.3"}),
+      ) ==
+        "ssl_min_protocol_version TLSv1.3 is not supported by the chronos backend (TLS 1.2 only)"
+      # The sslmode keeps it in force too, so its origin is named.
+      check parseError(
+        "host=h ssl_min_protocol_version=TLSv1.3", fakeEnv({"PGSSLMODE": "require"})
+      )
+        .startsWith("PGSSLMODE: ")
+      # Under allow, so does an authentication that needs TLS.
+      const allowDsn = "host=h sslmode=allow ssl_min_protocol_version=TLSv1.3"
+      check parseError(allowDsn, fakeEnv({"PGCHANNELBINDING": "require"})).startsWith(
+        "PGCHANNELBINDING: "
+      )
+      check parseError(
+        allowDsn,
+        fakeEnv({"PGREQUIREAUTH": "scram-sha-256-plus", "PGCHANNELBINDING": "prefer"}),
+      )
+        .startsWith("PGREQUIREAUTH: ")
+      # Not under another sslmode, which negotiates TLS whatever it says.
+      check parseError(
+        "host=h ssl_min_protocol_version=TLSv1.3",
+        fakeEnv({"PGCHANNELBINDING": "require"}),
+      )
+        .startsWith("ssl_min_protocol_version ")
+      # A TCP host anywhere in the list negotiates TLS.
+      check parseError(
+        "host=/run/postgresql,h ssl_min_protocol_version=TLSv1.3", DsnEnv()
+      )
+        .endsWith("not supported by the chronos backend (TLS 1.2 only)")
+    else:
+      check parseDsn("host=h ssl_min_protocol_version=TLSv1.3", environment = false).sslMinProtocolVersion ==
+        some(sslTls13)
+    # Without TLS the minimum is ignored, as libpq; allow's plaintext attempt
+    # comes first and its TLS attempt checks it.
+    for mode in ["disable", "allow"]:
+      checkpoint mode
+      check parseDsnWith(
+        "host=h sslmode=" & mode, fakeEnv({"PGSSLMINPROTOCOLVERSION": "TLSv1.3"})
+      ).sslMinProtocolVersion == some(sslTls13)
+    # A Unix socket never negotiates TLS, whatever the sslmode.
+    check parseDsnWith(
+      "host=/run/postgresql", fakeEnv({"PGSSLMINPROTOCOLVERSION": "TLSv1.3"})
+    ).sslMinProtocolVersion == some(sslTls13)
+
+  test "a maximum below TLS 1.2 is rejected":
+    for val in ["TLSv1", "TLSv1.1"]:
+      check parseError("host=h ssl_max_protocol_version=" & val, DsnEnv()) ==
+        "ssl_max_protocol_version below TLSv1.2 is not supported by this client"
+
+  test "a minimum above the maximum names where each came from":
+    # On chronos too: the order is checked before the TLS 1.3 minimum.
+    check parseError(
+      "host=h ssl_min_protocol_version=TLSv1.3 ssl_max_protocol_version=TLSv1.2",
+      DsnEnv(),
+    ) ==
+      "ssl_min_protocol_version TLSv1.3 is greater than ssl_max_protocol_version TLSv1.2"
+    let msg = parseError(
+      "host=h ssl_max_protocol_version=TLSv1.2",
+      fakeEnv({"PGSSLMINPROTOCOLVERSION": "TLSv1.3"}),
+    )
+    check msg.startsWith("PGSSLMINPROTOCOLVERSION: ")
+    check msg.endsWith("is greater than ssl_max_protocol_version TLSv1.2")
+
+suite "ConnConfig: TLS protocol version checks":
+  test "connect-time validation rejects a minimum above the maximum":
+    var cfg = ConnConfig(
+      host: "h", port: 5432, sslMode: sslPrefer, sslMaxProtocolVersion: some(sslTls12)
+    )
+    validateConnConfig(cfg)
+    cfg.sslMinProtocolVersion = some(sslTls13)
+    expect PgConfigError:
+      validateConnConfig(cfg)
+    cfg.sslMaxProtocolVersion = none(SslProtocolVersion)
+    when hasChronos:
+      expect PgConfigError:
+        validateConnConfig(cfg)
+    else:
+      validateConnConfig(cfg)
+    cfg.sslMode = sslDisable
+    validateConnConfig(cfg)
+    cfg.sslMode = sslAllow
+    validateConnConfig(cfg)
+    cfg.sslMode = sslPrefer
+    cfg.host = "/run/postgresql"
+    validateConnConfig(cfg)
+
+  test "initConnConfig takes both bounds":
+    let cfg = initConnConfig(host = "h", sslMaxProtocolVersion = some(sslTls12))
+    check cfg.sslMinProtocolVersion.isNone
+    check cfg.sslMaxProtocolVersion == some(sslTls12)
+    expect PgConfigError:
+      discard initConnConfig(
+        host = "h",
+        sslMinProtocolVersion = some(sslTls13),
+        sslMaxProtocolVersion = some(sslTls12),
       )
 
 suite "ConnConfig: protocol version checks":

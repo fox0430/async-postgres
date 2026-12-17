@@ -149,7 +149,13 @@ TLS uses OpenSSL on asyncdispatch and BearSSL (via
 and raises `PgConfigError` for settings that need TLS. Differences to weigh
 when choosing a backend:
 
-- chronos negotiates TLS 1.2 only; asyncdispatch also uses 1.3 when offered.
+- chronos negotiates TLS 1.2 only, so `ssl_min_protocol_version=TLSv1.3` is a
+  `PgConfigError` there (unless `sslmode=disable` or every host is a Unix
+  socket; under `sslmode=allow` only the TLS attempt fails, unless
+  `channel_binding` or `require_auth` needs TLS); asyncdispatch
+  also uses 1.3 when offered, and takes both `ssl_min_protocol_version` and
+  `ssl_max_protocol_version`. Without `-d:ssl` the two have no effect, which a
+  plaintext connection reports on stderr.
 - chronos fails the handshake on an expired or not-yet-valid server
   certificate even under `allow`/`prefer`, and `require` without a CA, where
   asyncdispatch does not check it.

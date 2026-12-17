@@ -257,6 +257,27 @@ suite "E2E: SSL Connection":
 
     waitFor t()
 
+  test "the TLS version follows sslMin/MaxProtocolVersion":
+    proc negotiated(min, max: Option[SslProtocolVersion]): Future[string] {.async.} =
+      var cfg = sslConfig(sslRequire)
+      cfg.sslMinProtocolVersion = min
+      cfg.sslMaxProtocolVersion = max
+      let conn = await connect(cfg)
+      let res = await conn.simpleQuery(
+        "SELECT version FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
+      )
+      await conn.close()
+      return res[0].rows[0][0].get().toString()
+
+    check waitFor(negotiated(some(sslTls12), some(sslTls12))) == "TLSv1.2"
+    when hasChronos:
+      check waitFor(negotiated(none(SslProtocolVersion), none(SslProtocolVersion))) ==
+        "TLSv1.2"
+    else:
+      check waitFor(negotiated(none(SslProtocolVersion), none(SslProtocolVersion))) ==
+        "TLSv1.3"
+      check waitFor(negotiated(some(sslTls13), none(SslProtocolVersion))) == "TLSv1.3"
+
   test "require_auth=scram-sha-256 connects over SSL, channel binding or not":
     # libpq's scram-sha-256 covers SCRAM-SHA-256-PLUS, which the server offers.
     # Only cbRequire proves that here; test_ssl pins each mode's choice.

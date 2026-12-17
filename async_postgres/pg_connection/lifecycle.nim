@@ -466,7 +466,8 @@ proc hostConfig(config: ConnConfig, entry: HostEntry, validated = false): ConnCo
   # negative timeout footgun) or have certs silently dropped by a successful
   # sslAllow plaintext attempt.
   if not validated:
-    validateConnConfig(result)
+    # The TLS minimum is checked against `entry` below.
+    validateConnSettings(result)
     validateClientCertConfig(result)
     validateRootCertConfig(result)
     # The sslAllow plaintext leg skips `negotiateSSL`: a direct/weak-sslmode
@@ -477,6 +478,9 @@ proc hostConfig(config: ConnConfig, entry: HostEntry, validated = false): ConnCo
     if not isUnixSocket(entry.dialAddr):
       # Before the dial; `negotiateSSL` repeats it for direct callers.
       validateVerifyFullHost(result, entry.effectiveHost)
+      if result.tlsFirst(overTcp = true):
+        checkSslMinProtocolSupported(result)
+        checkTlsVersionBoundsSupported(result)
 
   if entry.hostaddr.len > 0 and entry.hostaddr[0] == '/':
     # `hostaddr` is a numeric IP (libpq forces TCP/IP whenever it is
@@ -623,9 +627,7 @@ proc connectToHostImpl(
       return await connectToHostImpl(
         config, entry, alPlaintext, toDial, creds, reached, true
       )
-    if config.channelBinding == cbRequire or config.requireAuth == {amScramSha256Plus}:
-      # Channel binding and SCRAM-SHA-256-PLUS need TLS, so the plaintext leg
-      # could only fail.
+    if config.authNeedsTls:
       return await connectToHostImpl(config, entry, alTls, toDial, creds, reached, true)
     # sslAllow: try plaintext first, then fall back to SSL (libpq semantics).
     # WARNING: This is vulnerable to MITM downgrade attacks. A network
@@ -641,6 +643,18 @@ proc connectToHostImpl(
     except CatchableError as e:
       plainErr = e
     let plainErrMsg = oneLine(plainErr.msg)
+
+    # A TLS range this client cannot negotiate rules out the TLS leg, not the
+    # config: plaintext may work later, so its failure alone is the verdict.
+    try:
+      checkSslMinProtocolSupported(config)
+      checkTlsVersionBoundsSupported(config)
+    except PgConfigError as e:
+      raise foldFailures(
+        "sslmode=allow: plaintext attempt failed (" & plainErrMsg &
+          ") and SSL was not tried (" & oneLine(e.msg) & ")",
+        @[plainErr],
+      )
 
     # Still allow, not require: an 'N' here is no refusal of required TLS.
     try:

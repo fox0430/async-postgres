@@ -549,6 +549,20 @@ proc checkProtocolRange(config: ConnConfig) =
         " is greater than max_protocol_version " & $config.maxProtocolVersion,
     )
 
+proc parseSslProtocolVersion(key, val: string): Option[SslProtocolVersion] =
+  ## libpq's names in any case; "" is none. TLS 1.0 and 1.1 are
+  ## left to the caller: this client never negotiates them.
+  case val.toLowerAscii
+  of "", "tlsv1", "tlsv1.1":
+    none(SslProtocolVersion)
+  of "tlsv1.2":
+    some(sslTls12)
+  of "tlsv1.3":
+    some(sslTls13)
+  else:
+    raise
+      newException(PgConfigError, "invalid " & key & " value (len=" & $val.len & ")")
+
 proc applyParam(result: var ConnConfig, key, val: string) =
   ## Apply a single connection parameter to a ConnConfig.
   ##
@@ -675,6 +689,19 @@ proc applyParam(result: var ConnConfig, key, val: string) =
     result.minProtocolVersion = parseProtocolVersion(key, val)
   of "max_protocol_version":
     result.maxProtocolVersion = parseProtocolVersion(key, val)
+  of "ssl_min_protocol_version":
+    result.sslMinProtocolVersion = parseSslProtocolVersion(key, val)
+    # A minimum below TLS 1.2 stays none: the same TLS 1.2 floor applies, and
+    # errors do not name a version the user never set.
+    # Empty, libpq leaves the minimum to openssl.cnf; unset, it sets TLS 1.2.
+    result.setKeepsLibSslMin(val.len == 0)
+  of "ssl_max_protocol_version":
+    let v = parseSslProtocolVersion(key, val)
+    if v.isNone and val.len > 0:
+      raise newException(
+        PgConfigError, key & " below TLSv1.2 is not supported by this client"
+      )
+    result.sslMaxProtocolVersion = v
   of "max_scram_iterations":
     result.maxScramIterations = parseDsnInt(val, "max_scram_iterations", cInt = false)
     if result.maxScramIterations < 0:
@@ -1124,20 +1151,9 @@ proc rejectRawNul(config: ConnConfig) =
   rejectRawNulField("sslkey", config.sslKey)
   rejectRawNulField("passfile", config.passFile)
 
-proc validateConnConfig*(config: var ConnConfig) =
-  ## Mirror DSN guards for ``initConnConfig`` and the ``connect`` chokepoint
-  ## (DSN parsers validate inline; hand-built ``ConnConfig`` is re-checked at
-  ## connect time so numeric / hostaddr faults become ``PgConfigError``).
-  ##
-  ## An empty ``host`` with no ``hostaddr`` is rejected rather than defaulted
-  ## (matching the DSN parsers), so an unset template variable cannot hand the
-  ## credentials to whatever listens on localhost. The scalar
-  ## ``host``/``hostaddr``/``port`` are mirrored from ``hosts[0]``, which is
-  ## what ``getHosts`` dials. Negative ``connectTimeout`` becomes
-  ## ``ZeroDuration``. A ``credentialsProvider`` alongside a non-empty
-  ## ``password`` is rejected: which one is sent would not show. So are a
-  ## ``minProtocolVersion`` above ``maxProtocolVersion`` and an
-  ## ``extraParams`` name starting with ``_pq_.``.
+proc validateConnSettings*(config: var ConnConfig) =
+  ## ``validateConnConfig`` without its check of the TLS minimum against
+  ## ``config.hosts``, for a dial whose host they need not list. Sibling-only.
   rejectRawNul(config)
   if config.credentialsProvider != nil and config.password.len > 0:
     raise newException(
@@ -1223,6 +1239,7 @@ proc validateConnConfig*(config: var ConnConfig) =
   if config.maxScramIterations < 0:
     raise newException(PgConfigError, "max_scram_iterations must be non-negative")
   checkProtocolRange(config)
+  checkSslVersionOrder(config)
   for (k, v) in config.extraParams:
     checkStartupParamName(k)
     if isGucName(k, "client_encoding"):
@@ -1231,6 +1248,26 @@ proc validateConnConfig*(config: var ConnConfig) =
       checkDateStyle(v)
     elif k == "options": # the server matches this key case-sensitively
       checkOptionsPinnedParams(v)
+
+proc validateConnConfig*(config: var ConnConfig) =
+  ## Mirror DSN guards for ``initConnConfig`` and the ``connect`` chokepoint
+  ## (DSN parsers validate inline; hand-built ``ConnConfig`` is re-checked at
+  ## connect time so numeric / hostaddr faults become ``PgConfigError``).
+  ##
+  ## An empty ``host`` with no ``hostaddr`` is rejected rather than defaulted
+  ## (matching the DSN parsers), so an unset template variable cannot hand the
+  ## credentials to whatever listens on localhost. The scalar
+  ## ``host``/``hostaddr``/``port`` are mirrored from ``hosts[0]``, which is
+  ## what ``getHosts`` dials. Negative ``connectTimeout`` becomes
+  ## ``ZeroDuration``. A ``credentialsProvider`` alongside a non-empty
+  ## ``password`` is rejected: which one is sent would not show. So are a
+  ## ``minProtocolVersion`` above ``maxProtocolVersion``, an
+  ## ``sslMinProtocolVersion`` above ``sslMaxProtocolVersion`` (or one chronos
+  ## cannot reach, with the exceptions listed at that field) and an
+  ## ``extraParams`` name starting with ``_pq_.``.
+  validateConnSettings(config)
+  if config.tlsFirst:
+    checkSslMinProtocolSupported(config)
 
 proc initConnConfig*(
     host = DefaultHost,
@@ -1264,6 +1301,8 @@ proc initConnConfig*(
     sslRootCertSystem = false,
     minProtocolVersion = pv30,
     maxProtocolVersion = pv30,
+    sslMinProtocolVersion = none(SslProtocolVersion),
+    sslMaxProtocolVersion = none(SslProtocolVersion),
 ): ConnConfig =
   ## Create a connection configuration with sensible defaults.
   ## For DSN-based configuration, use `parseDsn` instead. Unlike `parseDsn`,
@@ -1311,6 +1350,8 @@ proc initConnConfig*(
     tcpUserTimeout: tcpUserTimeout,
     minProtocolVersion: minProtocolVersion,
     maxProtocolVersion: maxProtocolVersion,
+    sslMinProtocolVersion: sslMinProtocolVersion,
+    sslMaxProtocolVersion: sslMaxProtocolVersion,
   )
   validateConnConfig(result)
   validateClientCertConfig(result)
@@ -1382,9 +1423,9 @@ const
 proc libpqOnly(key, val: string): LibpqOnly =
   ## libpq keywords this client does not implement. Ignoring one that asks
   ## for a check or a limit would quietly weaken the connection, so those are
-  ## rejected unless the value asks for what already holds (TLS 1.2 or later,
-  ## no GSS encryption, a client certificate only if set, or
-  ## none when none is set). A value libpq itself refuses is `loInvalid`.
+  ## rejected unless the value asks for what already holds (no GSS
+  ## encryption, a client certificate only if set, or none when none is
+  ## set). A value libpq itself refuses is `loInvalid`.
   ##
   ## An empty value (never a variable's, which counts as unset) is stored by
   ## libpq, which refuses it for an enum option.
@@ -1397,21 +1438,6 @@ proc libpqOnly(key, val: string): LibpqOnly =
     of "disable": loNoClientCert
     of "require": loReject
     else: loInvalid
-  of "ssl_min_protocol_version", "ssl_max_protocol_version":
-    let v = val.toLowerAscii
-    if v.len == 0:
-      loIgnore # libpq too
-    elif v notin ["tlsv1", "tlsv1.1", "tlsv1.2", "tlsv1.3"]:
-      loInvalid
-    elif key == "ssl_min_protocol_version":
-      if v == "tlsv1.3": loReject else: loIgnore
-    else:
-      # asyncdispatch may negotiate TLS 1.3, so a lower cap would not hold
-      # there; chronos (BearSSL) speaks TLS 1.2 only.
-      when hasChronos:
-        if v in ["tlsv1.2", "tlsv1.3"]: loIgnore else: loReject
-      else:
-        if v == "tlsv1.3": loIgnore else: loReject
   of "gssencmode":
     case val
     of "disable", "prefer": loIgnore
@@ -1672,6 +1698,8 @@ proc applyFields(f: DsnFields, defaultsDir = ""): ConnConfig =
   var fallbackAppName = ""
   var minVersion = none(DsnItem)
   var maxVersion = none(DsnItem)
+  var sslVersionOrigins: array[2, string] # of ssl_min/max_protocol_version
+  var channelBindingOrigin, requireAuthOrigin = ""
   for it in f.items:
     case it.key
     of "service":
@@ -1680,6 +1708,14 @@ proc applyFields(f: DsnFields, defaultsDir = ""): ConnConfig =
       minVersion = some(it)
     of "max_protocol_version":
       maxVersion = some(it)
+    of "ssl_min_protocol_version":
+      sslVersionOrigins[0] = it.origin
+    of "ssl_max_protocol_version":
+      sslVersionOrigins[1] = it.origin
+    of "channel_binding":
+      channelBindingOrigin = it.origin
+    of "require_auth":
+      requireAuthOrigin = it.origin
     of "sslmode":
       modeGiven = true
       modeOrigin = it.origin
@@ -1742,6 +1778,10 @@ proc applyFields(f: DsnFields, defaultsDir = ""): ConnConfig =
     raise e.withOrigin(
       joinOrigins([minVersion.get(DsnItem()).origin, maxVersion.get(DsnItem()).origin])
     )
+  try:
+    checkSslVersionOrder(result)
+  except PgConfigError as e:
+    raise e.withOrigin(joinOrigins(sslVersionOrigins))
   if result.sslRootCertSystem:
     # As libpq: verify-full unless an sslmode is set anywhere, raised before
     # anything below reads the sslmode.
@@ -1806,6 +1846,19 @@ proc applyFields(f: DsnFields, defaultsDir = ""): ConnConfig =
     (host: f.hostOrigin, address: f.addrOrigin, port: f.portOrigin),
   )
   result.setHostDefaulted(not f.hostGiven and not f.addrGiven)
+  try:
+    # After the hosts: only a TCP host negotiates TLS.
+    if result.tlsFirst:
+      checkSslMinProtocolSupported(result)
+  except PgConfigError as e:
+    var origins = @[modeOrigin, sslVersionOrigins[0]]
+    if result.sslMode == sslAllow:
+      # Only an authentication that needs TLS makes allow negotiate it first.
+      if result.channelBinding == cbRequire:
+        origins.add channelBindingOrigin
+      if result.requireAuth == {amScramSha256Plus}:
+        origins.add requireAuthOrigin
+    raise e.withOrigin(joinOrigins(origins))
   if result.applicationName.len == 0:
     result.applicationName = fallbackAppName
   if tcpUserTimeout.isSome and result.keepAlive and
@@ -1921,9 +1974,16 @@ proc parseDsn*(dsn: string, environment = true): ConnConfig =
   ## A libpq keyword this client does not implement (``gssencmode=disable``,
   ## ``krbsrvname``, ...) is ignored wherever it is set, unless it asks for a
   ## check or a limit this client would not apply (``sslcrl``,
-  ## ``requirepeer``, ``ssl_min_protocol_version=TLSv1.3``, ...), which is a
-  ## ``PgConfigError``. So is a value libpq refuses too (an empty
-  ## ``sslcertmode=`` in the string or the service file, ...).
+  ## ``requirepeer``, ...), which is a ``PgConfigError``. So is a value libpq
+  ## refuses too (an empty ``sslcertmode=`` in the string or the service
+  ## file, ...). ``ssl_min_protocol_version`` and ``ssl_max_protocol_version``
+  ## take libpq's names in any case; a minimum below ``TLSv1.2`` reads as
+  ## ``TLSv1.2``, an empty one keeps a higher ``MinProtocol`` from
+  ## openssl.cnf, and a maximum below it is a ``PgConfigError``, as is a
+  ## minimum above the maximum or, on chronos, a ``TLSv1.3`` minimum (unless
+  ## ``sslmode=disable`` or every host is a Unix socket; under
+  ## ``sslmode=allow`` only its TLS attempt fails, unless ``channel_binding``
+  ## or ``require_auth`` needs TLS).
   ## ``tcp_user_timeout`` is read only as libpq reads it, for a TCP host with
   ## keepalives on (a malformed value there is a ``PgConfigError``), into
   ## ``ConnConfig.tcpUserTimeout``; it is applied to the socket on Linux, as
