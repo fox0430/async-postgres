@@ -85,7 +85,8 @@ type
       ## The failed attempts this error sums up, in order: each host's latest
       ## failure for ``connect`` (a host that answered but did not match
       ## ``target_session_attrs`` included), the plaintext and SSL legs of
-      ## ``sslmode=allow``, or a listen pump's last redial. Empty when it sums
+      ## ``sslmode=allow`` (only the plaintext one if SSL was not tried), or a
+      ## listen pump's last redial. Empty when it sums
       ## up nothing; ``connect``'s aggregate has one even for a single host.
     perHost: bool
       ## ``attempts`` are ``connect``'s hosts (all must clear), not one host's

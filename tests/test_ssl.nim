@@ -1,4 +1,4 @@
-import std/[unittest, strutils, os, base64]
+import std/[unittest, strutils, os, base64, options]
 
 import cert_fixtures
 import mock_pg_server
@@ -1135,6 +1135,138 @@ suite "SSL negotiation - sslAllow":
     check attemptCount == 2
     check raised
 
+  test "sslAllow's plaintext attempt ignores the TLS version bounds":
+    # chronos cannot reach TLS 1.3, but the plaintext attempt never needs it.
+    var sslEnabled = true
+
+    proc testBody() {.async.} =
+      let ms = startMockServer()
+
+      proc serverHandler() {.async.} =
+        let st = await ms.accept()
+        try:
+          await drainStartupMessage(st)
+          await sendAuthOkAndReady(st)
+          await drainUntilClose(st)
+        except CatchableError:
+          discard
+        await closeClient(st)
+
+      let serverFut = serverHandler()
+      let conn = await connect(
+        ConnConfig(
+          host: "127.0.0.1",
+          port: ms.port,
+          user: "test",
+          database: "test",
+          sslMode: sslAllow,
+          sslMinProtocolVersion: some(sslTls13),
+          # A fallback dial would find nobody accepting.
+          connectTimeout: seconds(5),
+        )
+      )
+      sslEnabled = conn.sslEnabled
+      await conn.close()
+      await serverFut
+      await closeServer(ms)
+
+    waitFor testBody()
+    check not sslEnabled
+
+  when hasChronos:
+    test "sslAllow reports the plaintext failure when TLS cannot be tried":
+      proc attempt(sqlState: string): ref CatchableError =
+        proc testBody(): Future[ref CatchableError] {.async.} =
+          let ms = startMockServer()
+
+          proc serverHandler() {.async.} =
+            let st = await ms.accept()
+            try:
+              await drainStartupMessage(st)
+              await sendBytes(
+                st,
+                buildErrorResponse(
+                  sqlState = sqlState, message = "refused", severity = "FATAL"
+                ),
+              )
+            except CatchableError:
+              discard
+            await closeClient(st)
+
+          let serverFut = serverHandler()
+          var err: ref CatchableError
+          try:
+            let conn = await connect(
+              ConnConfig(
+                host: "127.0.0.1",
+                port: ms.port,
+                user: "test",
+                database: "test",
+                sslMode: sslAllow,
+                sslMinProtocolVersion: some(sslTls13),
+                # A TLS dial would have no one to answer it.
+                connectTimeout: seconds(5),
+              )
+            )
+            await conn.close()
+          except CatchableError as e:
+            err = e
+          await serverFut
+          await closeServer(ms)
+          err
+
+        waitFor testBody()
+
+      # The server's answer decides, not the TLS range.
+      for (sqlState, advice) in [("57P03", raRetry), ("28P01", raStop)]:
+        checkpoint sqlState
+        let err = attempt(sqlState)
+        require err != nil
+        check err of PgConnectionError
+        check not (err of PgConfigError)
+        check "refused" in err.msg
+        check "SSL was not tried" in err.msg
+        check "not supported by the chronos backend" in err.msg
+        check retryAdvice(err) == advice
+
+    test "sslAllow rejects a TLS 1.3 minimum before the dial when auth needs TLS":
+      for (channelBinding, requireAuth) in [
+        (cbRequire, set[AuthMethod]({})), (cbPrefer, {amScramSha256Plus})
+      ]:
+        checkpoint $channelBinding & " " & $requireAuth
+        var cfg = ConnConfig(
+          host: "127.0.0.1",
+          port: 1,
+          sslMode: sslAllow,
+          sslMinProtocolVersion: some(sslTls13),
+          channelBinding: channelBinding,
+          requireAuth: requireAuth,
+        )
+        expect PgConfigError:
+          validateConnConfig(cfg)
+
+    test "connectToHost exempts a Unix socket from the TLS 1.3 minimum check":
+      # `hosts` lists a TCP host, but the socket dialed never negotiates TLS.
+      let config = ConnConfig(
+        hosts: @[HostEntry(host: "127.0.0.1", port: 1)],
+        user: "test",
+        database: "test",
+        sslMode: sslPrefer,
+        sslMinProtocolVersion: some(sslTls13),
+      )
+
+      proc t(config: ConnConfig): Future[ref CatchableError] {.async.} =
+        try:
+          let conn =
+            await connectToHost(config, HostEntry(host: "/nonexistent", port: 5432))
+          await conn.close()
+        except CatchableError as e:
+          return e
+
+      let err = waitFor t(config)
+      require err != nil
+      check not (err of PgConfigError)
+
   proc allowNeedingTls(
       channelBinding: ChannelBindingMode, requireAuth: set[AuthMethod]
   ): tuple[firstIsSslRequest: bool, err: ref PgConnectionError] =
@@ -1215,6 +1347,62 @@ suite "SSL negotiation - sslDisable":
 
     waitFor t()
     check raised
+
+  test "negotiateSSL rejects an inverted TLS version range":
+    proc t(): Future[string] {.async.} =
+      var conn = PgConnection()
+      conn.state = csReady
+      let config = ConnConfig(
+        host: "127.0.0.1",
+        port: 1,
+        user: "test",
+        database: "test",
+        sslMode: sslRequire,
+        sslMinProtocolVersion: some(sslTls13),
+        sslMaxProtocolVersion: some(sslTls12),
+      )
+      try:
+        await negotiateSSL(conn, config, "localhost")
+      except PgConfigError as e:
+        return e.msg
+
+    # Before the chronos TLS 1.3 check, as `parseDsn` orders them.
+    check "is greater than ssl_max_protocol_version" in waitFor t()
+
+  when hasChronos:
+    test "a TLS 1.3 minimum is checked against the TCP host dialed":
+      # A Unix-socket `hosts` list exempts nothing once TLS is negotiated.
+      let config = ConnConfig(
+        hosts: @[HostEntry(host: "/run/postgresql", port: 5432)],
+        user: "test",
+        database: "test",
+        sslMode: sslRequire,
+        sslMinProtocolVersion: some(sslTls13),
+      )
+
+      proc viaConnectToHost(config: ConnConfig): Future[ref PgError] {.async.} =
+        try:
+          let conn = await connectToHost(config, HostEntry(host: "127.0.0.1", port: 1))
+          await conn.close()
+        except PgError as e:
+          return e
+
+      proc viaNegotiateSsl(config: ConnConfig): Future[ref PgError] {.async.} =
+        var conn = PgConnection()
+        conn.state = csReady
+        try:
+          await negotiateSSL(conn, config, "localhost")
+        except PgError as e:
+          return e
+
+      for (label, err) in [
+        ("connectToHost", waitFor viaConnectToHost(config)),
+        ("negotiateSSL", waitFor viaNegotiateSsl(config)),
+      ]:
+        checkpoint label
+        require err != nil
+        check err of PgConfigError
+        check "not supported by the chronos backend" in err.msg
 
   test "sslDisable sends StartupMessage directly without SSLRequest":
     var firstMsgVersion: int32 = 0
@@ -2112,7 +2300,7 @@ when hasAsyncDispatch and defined(ssl):
         finally:
           SSL_free(ssl)
 
-  suite "SSL TLS 1.2 minimum version (OpenSSL backend)":
+  suite "SSL TLS version bounds (OpenSSL backend)":
     test "constant values match OpenSSL semantics":
       # std/openssl misdefines SSL_OP_NO_TLSv1_1 as bit 27 (TLSv1_2); the
       # local constant must be bit 28. SSL_OP_NO_SSLv2 is bit 24 on 1.0.x,
@@ -2120,25 +2308,134 @@ when hasAsyncDispatch and defined(ssl):
       check sslOpNoSslv2 == 0x01000000'i64
       check sslOpNoTlsv11 == 0x10000000'i64
       check sslTls12Version == 0x0303
+      check sslTls13Version == 0x0304
 
-    test "SET_MIN_PROTO_VERSION path is acknowledged and read back":
-      # Exercises `enforceTls12Minimum` (the helper `establishTls` calls) on
-      # the installed libssl and pins the exported constants.
-      const sslCtrlGetMinProtoVersion = 130 # SSL_CTRL_GET_MIN_PROTO_VERSION (1.1.0+)
-      let ctx = newContext(verifyMode = CVerifyNone)
+    test "the bounds are acknowledged and read back":
+      # Exercises `applyTlsVersionBounds` (the helper `establishTls` calls) on
+      # the installed libssl.
+      for (min, max, wantMin, wantMax) in [
+        (some(sslTls12), none(SslProtocolVersion), sslTls12Version, -1),
+        (some(sslTls12), some(sslTls12), sslTls12Version, sslTls12Version),
+        (some(sslTls13), some(sslTls13), sslTls13Version, sslTls13Version),
+      ]:
+        checkpoint $min & " " & $max
+        let ctx = newContext(verifyMode = CVerifyNone)
+        defer:
+          destroyContext(ctx)
+        # The system openssl.cnf may preset a maximum; no cap leaves it alone.
+        let presetMax = SSL_CTX_ctrl(ctx.context, sslCtrlGetMaxProtoVersion, 0, nil)
+        var controlled: bool
+        try:
+          controlled = applyTlsVersionBounds(ctx.context, min, max)
+        except PgConfigError:
+          # Only a libssl without TLS 1.3 (or its min-version control) may
+          # refuse a TLS 1.3 minimum.
+          check min == some(sslTls13)
+          check SSL_CTX_ctrl(
+            ctx.context, sslCtrlSetMinProtoVersion, sslTls13Version, nil
+          ) == 0
+          continue
+        if controlled:
+          # OpenSSL 1.1.0+; a wanted maximum of -1 means unchanged.
+          check SSL_CTX_ctrl(ctx.context, sslCtrlGetMinProtoVersion, 0, nil) == wantMin
+          check SSL_CTX_ctrl(ctx.context, sslCtrlGetMaxProtoVersion, 0, nil) ==
+            (if wantMax == -1: presetMax.int else: wantMax)
+        else:
+          # OpenSSL < 1.1.0 / old LibreSSL: the NO_* fallback mask must land in
+          # the context options, including the corrected NO_TLSv1_1 and NO_SSLv2
+          # bits.
+          let opts = SSL_CTX_ctrl(ctx.context, SSL_CTRL_OPTIONS, 0, nil)
+          check (opts and sslOpNoTlsv11) != 0
+          check (opts and sslOpNoSslv2) != 0
+
+    test "a range preset by openssl.cnf is replaced or rejected, never emptied":
+      const unset = none(SslProtocolVersion)
+
+      proc apply(
+          presetMin, presetMax: int,
+          min, max: Option[SslProtocolVersion],
+          keepsLibSslMin = false,
+      ): tuple[min, max: int, err: string] =
+        let ctx = newContext(verifyMode = CVerifyNone)
+        defer:
+          destroyContext(ctx)
+        # What openssl.cnf's MinProtocol / MaxProtocol do to a new context.
+        discard
+          SSL_CTX_ctrl(ctx.context, sslCtrlSetMinProtoVersion, presetMin.clong, nil)
+        discard
+          SSL_CTX_ctrl(ctx.context, sslCtrlSetMaxProtoVersion, presetMax.clong, nil)
+        try:
+          discard applyTlsVersionBounds(ctx.context, min, max, keepsLibSslMin)
+        except PgConfigError as e:
+          result.err = e.msg
+        result.min = SSL_CTX_ctrl(ctx.context, sslCtrlGetMinProtoVersion, 0, nil).int
+        result.max = SSL_CTX_ctrl(ctx.context, sslCtrlGetMaxProtoVersion, 0, nil).int
+
+      let probe = newContext(verifyMode = CVerifyNone)
       defer:
-        destroyContext(ctx)
-      let usedMinVersionControl = enforceTls12Minimum(ctx.context)
-      if usedMinVersionControl:
-        # OpenSSL 1.1.0+: the minimum must be readable back as TLS 1.2.
-        check SSL_CTX_ctrl(ctx.context, sslCtrlGetMinProtoVersion, 0, nil) ==
-          sslTls12Version
+        destroyContext(probe)
+      # Needs a libssl with TLS 1.3 and the controls that read the range back,
+      # and one that accepts an empty range (LibreSSL refuses the second bound).
+      if SSL_CTX_ctrl(probe.context, sslCtrlSetMinProtoVersion, sslTls13Version, nil) ==
+          0 or
+          SSL_CTX_ctrl(probe.context, sslCtrlGetMinProtoVersion, 0, nil) !=
+          sslTls13Version or
+          SSL_CTX_ctrl(probe.context, sslCtrlSetMaxProtoVersion, sslTls12Version, nil) ==
+          0:
+        skip()
       else:
-        # OpenSSL < 1.1.0 / LibreSSL: the NO_* fallback mask must land in the
-        # context options, including the corrected NO_TLSv1_1 and NO_SSLv2 bits.
-        let opts = SSL_CTX_ctrl(ctx.context, SSL_CTRL_OPTIONS, 0, nil)
-        check (opts and sslOpNoTlsv11) != 0
-        check (opts and sslOpNoSslv2) != 0
+        const (v12, v13) = (sslTls12Version, sslTls13Version)
+        # The minimum replaces the preset one, also without an explicit one.
+        check apply(v13, 0, unset, unset) == (v12, 0, "")
+        check apply(v13, 0, some(sslTls12), unset) == (v12, 0, "")
+        check apply(0, 0, unset, unset) == (v12, 0, "")
+        check apply(0x0301, 0, unset, unset) == (v12, 0, "")
+        # An explicit maximum lifts the preset one; an empty range is an error.
+        check apply(0, v12, some(sslTls13), some(sslTls13)) == (v13, v13, "")
+        check apply(0, v12, some(sslTls13), unset).err ==
+          "ssl_min_protocol_version TLSv1.3 is above the MaxProtocol set in openssl.cnf"
+        check apply(0, 0x0302, unset, unset).err ==
+          "the MaxProtocol set in openssl.cnf is below TLSv1.2, " &
+          "the lowest version this client accepts"
+        check apply(v13, 0, unset, some(sslTls12)) == (v12, v12, "")
+        # An empty ssl_min_protocol_version keeps a preset one above TLS 1.2.
+        check apply(v13, 0, unset, unset, true) == (v13, 0, "")
+        check apply(0, 0, unset, unset, true) == (v12, 0, "")
+        check apply(0x0301, 0, unset, unset, true) == (v12, 0, "")
+        check apply(v13, 0, some(sslTls12), unset, true) == (v12, 0, "")
+        check apply(v13, 0, unset, some(sslTls12), true).err ==
+          "ssl_max_protocol_version TLSv1.2 is below the MinProtocol set in openssl.cnf"
+        check apply(v13, v12, unset, unset, true).err ==
+          "the MaxProtocol set in openssl.cnf is below its MinProtocol"
+
+    test "the pre-dial check agrees with the handshake's":
+      for (min, max) in [
+        (some(sslTls12), some(sslTls12)),
+        (some(sslTls13), none(SslProtocolVersion)),
+        (some(sslTls13), some(sslTls13)),
+      ]:
+        checkpoint $min & " " & $max
+        let ctx = newContext(verifyMode = CVerifyNone)
+        defer:
+          destroyContext(ctx)
+        var applied = true
+        try:
+          discard applyTlsVersionBounds(ctx.context, min, max)
+        except PgConfigError:
+          applied = false
+        var passed = true
+        try:
+          checkTlsVersionBoundsSupported(
+            ConnConfig(
+              host: "h",
+              sslMode: sslRequire,
+              sslMinProtocolVersion: min,
+              sslMaxProtocolVersion: max,
+            )
+          )
+        except PgConfigError:
+          passed = false
+        check applied == passed
 
   suite "SSL driveTlsHandshake (OpenSSL backend)":
     # `wrapConnectedSocket` defers the TLS handshake until the first

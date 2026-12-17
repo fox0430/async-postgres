@@ -60,6 +60,7 @@ export types.PgConnState
 export types.state
 export types.SslMode
 export types.SslNegotiation
+export types.SslProtocolVersion
 export types.ChannelBindingMode
 export types.AuthMethod
 export types.TargetSessionAttrs

@@ -17,7 +17,15 @@
 ## ==========================  ======================================  ====================================
 ## Behavior                    asyncdispatch (OpenSSL)                 chronos (BearSSL)
 ## ==========================  ======================================  ====================================
-## Negotiated TLS              1.2 minimum, 1.3 when offered           Pinned to 1.2
+## Negotiated TLS              1.2 minimum, 1.3 when offered;          Pinned to 1.2; ``sslTls13`` as
+##                             ``sslMin/MaxProtocolVersion`` narrow    ``sslMinProtocolVersion`` is a
+##                             it. A ``MaxProtocol`` in openssl.cnf    ``PgConfigError`` (not with
+##                             below the minimum is a                  ``sslDisable`` or only Unix
+##                             ``PgConfigError``, unless               sockets; ``sslAllow`` fails
+##                             ``sslMaxProtocolVersion`` overrides     on its TLS attempt only,
+##                             it (``sslPrefer`` still takes a         unless auth needs TLS)
+##                             server without TLS in plaintext;
+##                             ``sslAllow`` as on chronos)
 ## Expired/not-yet-valid cert  Accepted (not verified) under           Handshake fails with
 ##                             ``allow``/``prefer``, and ``require``   ``PgConnectionError``
 ##                             without ``sslrootcert``
@@ -97,6 +105,8 @@
 ## - a client certificate that will not be sent (no TLS support, a Unix-socket
 ##   connection, or that plaintext fallback, which then writes two lines),
 ##   unless it is libpq's default ``postgresql.crt``, which libpq drops silently
+## - TLS version bounds in a build without TLS, which connects in plaintext
+##   under ``sslmode=prefer`` / ``allow``
 ## - ``channel_binding=prefer`` passing over an offered SCRAM-SHA-256-PLUS for
 ##   lack of a server certificate (written once startup completes)
 ## - temp-file cleanup failures

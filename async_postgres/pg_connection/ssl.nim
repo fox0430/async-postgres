@@ -25,6 +25,8 @@ import ../[async_backend, pg_errors, pg_protocol, pg_types]
 import types
 when hasTls:
   import buffer_io
+when not hasChronos:
+  import std/options
 
 proc normalizeIpLiteralHost(host: string): string =
   ## Strip bracketing (`[::1]`) and zone suffixes (`fe80::1%eth0`) from an
@@ -77,10 +79,15 @@ when hasAsyncDispatch and defined(ssl):
 
   const
     sslCtrlSetMinProtoVersion = 123
-      ## OpenSSL `SSL_CTRL_SET_MIN_PROTO_VERSION` (1.1.0+); a 0 return means the
-      ## control is unsupported and the NO_* mask fallback applies.
-    sslTls12Version = 0x0303
-      ## Wire value of TLS 1.2, the minimum version enforced by `establishTls`.
+      ## OpenSSL `SSL_CTRL_SET_MIN_PROTO_VERSION` (1.1.0+); 0 means refused.
+    sslCtrlSetMaxProtoVersion = 124 ## OpenSSL `SSL_CTRL_SET_MAX_PROTO_VERSION` (1.1.0+)
+    sslCtrlGetMinProtoVersion = 130
+      ## OpenSSL `SSL_CTRL_GET_MIN_PROTO_VERSION`; 0 means no minimum, or no
+      ## such control.
+    sslCtrlGetMaxProtoVersion = 131
+      ## OpenSSL `SSL_CTRL_GET_MAX_PROTO_VERSION`; 0 as for the minimum.
+    sslTls12Version = 0x0303 ## Wire value of TLS 1.2.
+    sslTls13Version = 0x0304 ## Wire value of TLS 1.3.
     sslOpNoSslv2 = 0x01000000'i64
       ## OpenSSL `SSL_OP_NO_SSLv2` (bit 24). 1.1.0+ removed SSLv2 (value 0);
       ## 1.0.x still honors the mask, which is when this fallback runs.
@@ -89,11 +96,33 @@ when hasAsyncDispatch and defined(ssl):
       ## bit 27 (`SSL_OP_NO_TLSv1_2`); shadow it so the fallback mask disables
       ## TLS 1.1 and below.
 
-  proc enforceTls12Minimum(ctx: SslCtx): bool =
-    ## Enforce TLS 1.2+. Returns true if min-version control ran.
-    let minVersionSet =
-      SSL_CTX_ctrl(ctx, sslCtrlSetMinProtoVersion, sslTls12Version, nil)
-    if minVersionSet == 0:
+  func wireVersion(v: SslProtocolVersion): clong =
+    case v
+    of sslTls12: sslTls12Version
+    of sslTls13: sslTls13Version
+
+  proc applyTlsVersionBounds(
+      ctx: SslCtx, min, max: Option[SslProtocolVersion], keepsLibSslMin = false
+  ): bool {.raises: [PgConfigError].} =
+    ## Set the TLS version range. ``ctx`` starts with the range openssl.cnf
+    ## sets; the minimum replaces its own, TLS 1.2 by default, as in libpq.
+    ## With ``keepsLibSslMin`` and no ``min``, one above TLS 1.2 stays.
+    ## Returns false if the NO_* option mask was used instead.
+    let minVersion = min.get(sslTls12)
+    let keepMin =
+      keepsLibSslMin and min.isNone and
+      SSL_CTX_ctrl(ctx, sslCtrlGetMinProtoVersion, 0, nil) > sslTls12Version
+    if not keepMin and
+        SSL_CTX_ctrl(ctx, sslCtrlSetMinProtoVersion, minVersion.wireVersion, nil) == 0:
+      # No min-version control (OpenSSL < 1.1.0, old LibreSSL), or a TLS 1.3
+      # minimum on 1.1.0, which tops out at TLS 1.2.
+      if minVersion > sslTls12:
+        raise newException(
+          PgConfigError,
+          "ssl_min_protocol_version " & $minVersion & " is not supported by this libssl",
+        )
+      # Such a libssl predates TLS 1.3 (LibreSSL has the control since 2.7),
+      # so a TLS 1.2 cap already holds.
       discard SSL_CTX_ctrl(
         ctx,
         SSL_CTRL_OPTIONS,
@@ -101,6 +130,31 @@ when hasAsyncDispatch and defined(ssl):
         nil,
       )
       return false
+    if max.isSome and
+        SSL_CTX_ctrl(ctx, sslCtrlSetMaxProtoVersion, max.get.wireVersion, nil) == 0 and
+        max.get != sslTls13:
+      # OpenSSL 1.1.0 refuses a TLS 1.3 bound, but has no TLS 1.3 to cap.
+      raise newException(
+        PgConfigError, "could not set ssl_max_protocol_version " & $max.get
+      )
+    # Without a requested maximum, openssl.cnf's may lie below the minimum.
+    # OpenSSL accepts an empty range and only fails the handshake.
+    let maxSet = SSL_CTX_ctrl(ctx, sslCtrlGetMaxProtoVersion, 0, nil)
+    if maxSet != 0 and maxSet < SSL_CTX_ctrl(ctx, sslCtrlGetMinProtoVersion, 0, nil):
+      raise newException(
+        PgConfigError,
+        if keepMin and max.isSome:
+          "ssl_max_protocol_version " & $max.get &
+            " is below the MinProtocol set in openssl.cnf"
+        elif keepMin:
+          "the MaxProtocol set in openssl.cnf is below its MinProtocol"
+        elif min.isNone:
+          "the MaxProtocol set in openssl.cnf is below " & $minVersion &
+            ", the lowest version this client accepts"
+        else:
+          "ssl_min_protocol_version " & $minVersion &
+            " is above the MaxProtocol set in openssl.cnf",
+      )
     return true
 
   # On asyncdispatch `conn.socket` is an `AsyncSocket`, so `wrapConnectedSocket`
@@ -393,6 +447,30 @@ proc validateVerifyFullHost*(
       PgSecurityError,
       "sslmode=verify-full: host name must not start with '.': " & sslHost,
     )
+
+proc checkTlsVersionBoundsSupported*(config: ConnConfig) {.raises: [PgConfigError].} =
+  ## Fail before any dial on a TLS version range the loaded libssl cannot set,
+  ## rather than after the server has accepted the SSLRequest. The caller
+  ## checks ``tlsFirst``.
+  when hasAsyncDispatch and defined(ssl):
+    # A server without TLS gets plaintext; `establishTls` checks for the rest.
+    if config.sslMode == sslPrefer:
+      return
+    # Nothing to probe with: `establishTls` reports the failure itself.
+    let ctx =
+      try:
+        SSL_CTX_new(SSLv23_method())
+      except LibraryError:
+        return
+    if ctx == nil:
+      return
+    try:
+      discard applyTlsVersionBounds(
+        ctx, config.sslMinProtocolVersion, config.sslMaxProtocolVersion,
+        config.keepsLibSslMin,
+      )
+    finally:
+      SSL_CTX_free(ctx)
 
 proc validateDirectSslCompatible*(config: ConnConfig) {.raises: [PgConfigError].} =
   ## Reject ``sslnegotiation=direct`` with weak ``sslmode``.
@@ -703,8 +781,12 @@ when hasTls:
         except CatchableError as e:
           raise
             newException(PgConnectionError, "Failed to create SSL context: " & e.msg, e)
-        # Enforce TLS 1.2+ (std/net leaves the min at the library default).
-        discard enforceTls12Minimum(ctx.context)
+        # std/net leaves the range at the library default, whose minimum may
+        # be below TLS 1.2.
+        discard applyTlsVersionBounds(
+          ctx.context, config.sslMinProtocolVersion, config.sslMaxProtocolVersion,
+          config.keepsLibSslMin,
+        )
         if config.verifiesServerCert:
           SSL_CTX_set_verify(ctx.context, SSL_VERIFY_PEER, nil)
 
@@ -863,7 +945,7 @@ proc negotiateSSL*(conn: PgConnection, config: ConnConfig, sslHost: string) {.as
   ## Negotiate TLS (SSLRequest or Direct). ``sslHost`` is cert verification name.
   ## Only ``prefer`` falls back to plaintext on 'N'; without TLS in this build,
   ## ``prefer`` and ``allow`` return at once (a notice only if a client
-  ## certificate is configured).
+  ## certificate or a TLS version bound is configured).
   ## Downgrade and fallback notices (plaintext fallback, dropped client
   ## certificate) go to stderr only; no tracer event is emitted (full list in
   ## the ``async_postgres`` module doc).
@@ -879,10 +961,15 @@ proc negotiateSSL*(conn: PgConnection, config: ConnConfig, sslHost: string) {.as
   validateRootCertConfig(config)
   validateDirectSslCompatible(config)
   validateTlsConfig(config)
+  # TLS is negotiated here, whatever `config.hosts` lists or the sslmode.
+  checkSslVersionOrder(config)
+  checkSslMinProtocolSupported(config)
   when not hasTls:
     # Only prefer and allow get here: plaintext without an SSLRequest.
     if config.explicitClientCert:
       warnStderr "pg_connection: client certificate will NOT be sent: this build has no TLS (compile with -d:ssl)"
+    if config.sslMinProtocolVersion.isSome or config.sslMaxProtocolVersion.isSome:
+      warnStderr "pg_connection: the TLS version bounds have no effect, connecting in plaintext: this build has no TLS (compile with -d:ssl)"
     return
   else:
     validateVerifyFullHost(config, sslHost)

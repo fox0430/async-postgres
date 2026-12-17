@@ -168,6 +168,12 @@ type
     sslnPostgres ## Traditional SSLRequest negotiation (default)
     sslnDirect ## Direct SSL: start TLS immediately without SSLRequest (PostgreSQL 17+)
 
+  SslProtocolVersion* = enum
+    ## TLS version bound (libpq ``ssl_min_protocol_version`` /
+    ## ``ssl_max_protocol_version``). TLS 1.1 and below are never negotiated.
+    sslTls12 = "TLSv1.2"
+    sslTls13 = "TLSv1.3"
+
   ChannelBindingMode* = enum
     ## SCRAM channel binding policy (libpq-compatible).
     cbPrefer ## Use SCRAM-SHA-256-PLUS when SSL and server support it (default).
@@ -256,6 +262,10 @@ type
       ## The PEM ``parseDsn`` took from libpq's default ``postgresql.crt``,
       ## which libpq sends only over TLS and drops without a word elsewhere.
       ## Kept whole so an ``sslCert`` set over it counts as explicit.
+    keepsLibSslMin: bool
+      ## An empty ``ssl_min_protocol_version=`` was given: without an
+      ## ``sslMinProtocolVersion``, openssl.cnf's ``MinProtocol`` stays if it
+      ## is above TLS 1.2.
     database*: string
     sslMode*: SslMode
       ## SSL/TLS negotiation mode. `parseDsn` and `initConnConfig` default this
@@ -294,6 +304,32 @@ type
       ## Send TLS SNI (default true; suppressed for IP/empty host). chronos
       ## ignores it: it sends SNI only under `sslVerifyFull`, where BearSSL
       ## checks the same name.
+    sslMinProtocolVersion*: Option[SslProtocolVersion]
+      ## Lowest TLS version accepted (default none: TLS 1.2). Overrides the
+      ## ``MinProtocol`` in openssl.cnf even when none, as in libpq, but not a
+      ## version its ``Protocol`` turns off. Also as in libpq, an empty
+      ## ``ssl_min_protocol_version=`` in a DSN keeps that ``MinProtocol``,
+      ## here only if it is above TLS 1.2.
+      ## On asyncdispatch, a ``MaxProtocol`` in openssl.cnf below the minimum
+      ## fails ``connect`` with ``PgConfigError``; set
+      ## ``sslMaxProtocolVersion`` to override it. ``sslPrefer`` still connects
+      ## in plaintext to a server without TLS, and under ``sslAllow`` only the
+      ## TLS attempt fails, as for chronos below. Without ``-d:ssl`` neither
+      ## bound has any effect: ``sslPrefer`` and ``sslAllow`` connect in
+      ## plaintext, with a notice on stderr.
+      ## ``sslTls13`` is a ``PgConfigError`` on chronos, whose BearSSL speaks
+      ## TLS 1.2 only, unless no TLS is negotiated (``sslDisable`` or only
+      ## Unix sockets). Under ``sslAllow`` only its TLS attempt fails, unless
+      ## ``channelBinding`` or ``requireAuth`` needs TLS.
+    sslMaxProtocolVersion*: Option[SslProtocolVersion]
+      ## Highest TLS version offered (default none: the highest the TLS
+      ## library allows, which ``MaxProtocol`` in openssl.cnf may cap; a set
+      ## value overrides that cap, which fails ``connect`` with
+      ## ``PgConfigError`` when below the minimum, with the ``sslPrefer`` and
+      ## ``sslAllow`` exceptions given there). Must not be below
+      ## ``sslMinProtocolVersion``. No effect without ``-d:ssl``, as for the
+      ## minimum. chronos never goes above TLS 1.2 whatever
+      ## this says.
     channelBinding*: ChannelBindingMode
       ## SCRAM channel binding policy (default cbPrefer). `cbRequire` fails the
       ## connection if SCRAM-SHA-256-PLUS cannot actually be used (libpq parity).
@@ -1015,6 +1051,17 @@ proc validateRootCertConfig*(config: ConnConfig) {.raises: [PgConfigError].} =
         "\" may not be used with sslrootcert=system (use \"verify-full\")",
     )
 
+proc checkSslVersionOrder*(config: ConnConfig) {.raises: [PgConfigError].} =
+  ## Reject an ssl_min_protocol_version above ssl_max_protocol_version.
+  let min = config.sslMinProtocolVersion
+  let max = config.sslMaxProtocolVersion
+  if min.isSome and max.isSome and max.get < min.get:
+    raise newException(
+      PgConfigError,
+      "ssl_min_protocol_version " & $min.get &
+        " is greater than ssl_max_protocol_version " & $max.get,
+    )
+
 proc validateTlsConfig*(
     config: ConnConfig, overTcp = true
 ) {.raises: [PgConfigError].} =
@@ -1058,6 +1105,14 @@ proc setDefaultSslCert*(config: var ConnConfig, pem: string) {.inline.} =
   ## Sibling-only, like ``hostDefaulted``.
   config.defaultSslCert = pem
 
+func keepsLibSslMin*(config: ConnConfig): bool {.inline.} =
+  ## Sibling-only, like ``hostDefaulted``.
+  config.keepsLibSslMin
+
+proc setKeepsLibSslMin*(config: var ConnConfig, value: bool) {.inline.} =
+  ## Sibling-only, like ``hostDefaulted``.
+  config.keepsLibSslMin = value
+
 func verifiesServerCert*(config: ConnConfig): bool {.inline.} =
   ## Whether the server's certificate chain is checked against
   ## ``sslRootCert`` or, with ``sslRootCertSystem`` (always verify-full),
@@ -1084,6 +1139,46 @@ func dialAddr*(entry: HostEntry): string {.inline.} =
   ## The address actually dialed: `hostaddr` when given, otherwise `host`.
   ## Unlike libpq, a name in `hostaddr` is resolved rather than rejected.
   if entry.hostaddr.len > 0: entry.hostaddr else: entry.host
+
+func onlyUnixSockets(config: ConnConfig): bool =
+  ## Every host is a Unix socket, so no TLS is ever negotiated.
+  if config.hosts.len == 0:
+    isUnixSocket(if config.hostaddr.len > 0: config.hostaddr else: config.host)
+  else:
+    for entry in config.hosts:
+      if not isUnixSocket(entry.dialAddr):
+        return false
+    true
+
+func authNeedsTls*(config: ConnConfig): bool {.inline.} =
+  ## Channel binding and SCRAM-SHA-256-PLUS need TLS, so sslmode=allow skips
+  ## the plaintext attempt, which could only fail. Sibling-only.
+  config.channelBinding == cbRequire or config.requireAuth == {amScramSha256Plus}
+
+func tlsFirst*(config: ConnConfig, overTcp = not config.onlyUnixSockets): bool =
+  ## The first attempt negotiates TLS, so a TLS setting this client cannot
+  ## honour fails before the dial. Not under sslmode=allow, whose plaintext
+  ## attempt needs no TLS (unless ``authNeedsTls``): libpq sets TLS up only to
+  ## negotiate it. A dial passes ``overTcp`` for its own host: ``config.hosts``
+  ## need not list it.
+  overTcp and (
+    case config.sslMode
+    of sslDisable: false
+    of sslAllow: config.authNeedsTls
+    else: true
+  )
+
+proc checkSslMinProtocolSupported*(config: ConnConfig) {.raises: [PgConfigError].} =
+  ## Reject a TLS minimum this backend cannot reach, for TLS about to be
+  ## negotiated (see ``tlsFirst``).
+  when hasChronos:
+    let min = config.sslMinProtocolVersion.get(sslTls12)
+    if min > sslTls12:
+      raise newException(
+        PgConfigError,
+        "ssl_min_protocol_version " & $min &
+          " is not supported by the chronos backend (TLS 1.2 only)",
+      )
 
 func displayHost*(entry: HostEntry): string {.inline.} =
   ## Host name for display and back-compat scalars: `host`, falling back to
