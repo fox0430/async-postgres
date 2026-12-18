@@ -922,6 +922,10 @@ declareAsyncCallback(
 const
   RecvBufSize* = 131072 ## Size of the temporary read buffer for recv operations
 
+  RecvBufKeepCap* = 4 * RecvBufSize
+    ## Largest ``recvBuf`` capacity kept once the buffer drains. A larger one
+    ## is left by a message that did not fit and is freed by ``trimRecvBuf``.
+
   ClientCertPairingErrorMsg* =
     "sslcert and sslkey must be provided together for client certificate auth"
     ## Shared so the wording can't drift between the config-time and
@@ -2639,6 +2643,14 @@ proc failNotifyWaiter*(conn: PgConnection, err: ref PgError = nil) {.raises: [].
 
 # Receive buffer
 
+proc trimRecvBuf*(conn: PgConnection) =
+  ## Free a drained ``recvBuf`` whose capacity exceeds ``RecvBufKeepCap``.
+  ## Called where the conn goes idle, not per read, so a workload of large
+  ## results keeps its buffer. No read may be in flight.
+  if conn.recvBufLen == 0 and conn.recvBuf.capacity > RecvBufKeepCap:
+    conn.recvBuf = @[]
+    conn.recvBufStart = 0
+
 proc compactRecvBuf*(conn: PgConnection) =
   ## Move the unparsed bytes to the front, freeing the space already parsed.
   ## Only safe before reading new data from the socket: it moves bytes an
@@ -2708,9 +2720,10 @@ proc fillRecvBuf*(
     conn.recvBuf.setLen(oldLen + n)
   elif hasAsyncDispatch:
     # On timeout, `wait()` cannot cancel `recvInto` — the orphan may still write
-    # into `recvBuf[oldLen..]` after we truncate. Safe because `recvMessage`, the
-    # only caller that passes a timeout, marks csClosed itself before any later
-    # read can be issued, and seq shrink keeps capacity.
+    # into `recvBuf[oldLen..]` after we truncate. Safe only because `recvMessage`,
+    # the only caller that passes a timeout, marks csClosed itself, and a closed
+    # conn's transport is closed (failing the orphan) before its storage is
+    # read into, trimmed or replaced again.
     let oldLen = conn.recvBuf.len
     conn.recvBuf.setLen(oldLen + RecvBufSize)
     var n: int

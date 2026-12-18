@@ -7,7 +7,7 @@ import
     pg_advisory_lock,
   ]
 
-from ../async_postgres/pg_connection/types import timeZoneChanged
+from ../async_postgres/pg_connection/types import timeZoneChanged, RecvBufKeepCap
 
 import e2e_common
 
@@ -236,6 +236,24 @@ suite "E2E: Connection Pool":
       conn2.release()
 
       await pool.close()
+
+    waitFor t()
+
+suite "E2E: Pool receive buffer":
+  test "a release after a large result frees the receive buffer":
+    proc t() {.async.} =
+      let pool = await newPool(initPoolConfig(plainConfig(), minSize = 0, maxSize = 1))
+      defer:
+        await pool.close()
+
+      let conn = await pool.acquire()
+      let big = await conn.queryValue(string, "SELECT repeat('x', 2000000)")
+      doAssert big.len == 2_000_000
+      doAssert conn.recvBuf.capacity > RecvBufKeepCap
+      conn.release()
+      # Parks after the background reset.
+      doAssert await pool.settles(idle = 1, active = 0)
+      doAssert conn.recvBuf.capacity <= RecvBufKeepCap
 
     waitFor t()
 

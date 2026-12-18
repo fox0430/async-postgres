@@ -447,3 +447,32 @@ suite "closed-connection contract on the transport paths":
 
     waitFor testBody()
     check isStateError
+
+suite "recvBuf trimming":
+  proc drainedConn(size: int): PgConnection =
+    result = PgConnection(recvBuf: newSeq[byte](size))
+    result.recvBufStart = size
+
+  test "a drained buffer over RecvBufKeepCap is freed":
+    let conn = drainedConn(RecvBufKeepCap + 1)
+    conn.trimRecvBuf()
+    check conn.recvBuf.capacity == 0
+    check conn.recvBufStart == 0
+
+  test "a drained buffer within RecvBufKeepCap keeps its capacity":
+    let conn = drainedConn(RecvBufKeepCap)
+    conn.trimRecvBuf()
+    check conn.recvBuf.capacity == RecvBufKeepCap
+    check conn.recvBufStart == RecvBufKeepCap
+
+  test "unparsed bytes keep a large buffer":
+    let conn = drainedConn(RecvBufKeepCap + 1)
+    conn.recvBufStart = conn.recvBuf.len - 1
+    conn.trimRecvBuf()
+    check conn.recvBuf.capacity > RecvBufKeepCap
+    check conn.recvBufLen == 1
+
+  test "compactRecvBuf keeps a drained large buffer":
+    let conn = drainedConn(RecvBufKeepCap + 1)
+    conn.compactRecvBuf()
+    check conn.recvBuf.capacity > RecvBufKeepCap

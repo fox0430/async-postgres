@@ -3,6 +3,7 @@ from std/times import dateTime, mJan, mFeb, utc, `==`
 from std/strutils import startsWith, contains
 
 import ../async_postgres/[async_backend, pg_types, pg_client, pg_connection]
+from ../async_postgres/pg_connection/types import RecvBufKeepCap, recvBuf
 
 import cert_fixtures
 import dsn_fixtures
@@ -71,6 +72,21 @@ suite "E2E: Basic Connection":
       let conn = await connect(plainConfig())
       doAssert conn.serverParams.hasKey("server_version")
       doAssert conn.serverParams.hasKey("server_encoding")
+      await conn.close()
+
+    waitFor t()
+
+  test "a large result's receive buffer survives the next read":
+    # Freed only where the conn goes idle, so repeated large results do not
+    # regrow it per query.
+    proc t() {.async.} =
+      let conn = await connect(plainConfig())
+      let big = await conn.queryValue(string, "SELECT repeat('x', 2000000)")
+      doAssert big.len == 2_000_000
+      let cap = conn.recvBuf.capacity
+      doAssert cap > RecvBufKeepCap
+      doAssert (await conn.queryValue(int32, "SELECT 1")) == 1
+      doAssert conn.recvBuf.capacity == cap
       await conn.close()
 
     waitFor t()
