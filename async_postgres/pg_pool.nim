@@ -1226,6 +1226,8 @@ proc releaseCore(
   # by a different borrower.
   if pool.tryHandoffToWaiter(conn):
     return (false, true)
+  # Only on the idle path: a waiter uses the conn at once and would regrow it.
+  conn.trimRecvBuf()
   if pool.active > 0:
     pool.active.dec
   pool.idle.addLast(PooledConn(conn: conn, lastUsedAt: now))

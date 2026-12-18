@@ -209,6 +209,7 @@ async_postgres/pg_connection/types.nim	PgClosedReason
 async_postgres/pg_connection/types.nim	PgClosedReason.crClosed
 async_postgres/pg_connection/types.nim	PgClosedReason.crClosedByUser
 async_postgres/pg_connection/types.nim	PgClosedReason.crOpen
+async_postgres/pg_connection/types.nim	RecvBufKeepCap
 async_postgres/pg_connection/types.nim	RecvBufSize
 async_postgres/pg_connection/types.nim	ReplWrite
 async_postgres/pg_connection/types.nim	ReplWrite.frame
@@ -442,6 +443,7 @@ async_postgres/pg_connection/types.nim	tlsStream
 async_postgres/pg_connection/types.nim	tracer
 async_postgres/pg_connection/types.nim	transport
 async_postgres/pg_connection/types.nim	transportCloseFut
+async_postgres/pg_connection/types.nim	trimRecvBuf
 async_postgres/pg_connection/types.nim	txAbortFields
 async_postgres/pg_connection/types.nim	unregisterNotifyWaiter
 async_postgres/pg_connection/types.nim	updateReplMaxReceivedLsn

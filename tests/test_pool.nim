@@ -594,6 +594,17 @@ suite "Pool release":
     check pool.idle.len == 1
     check pool.idle[0].conn == conn
 
+  test "release frees a peak-sized drained recvBuf":
+    let pool = makePool()
+    let conn = mockConn()
+    conn.recvBuf.setLen(RecvBufKeepCap + 1)
+    conn.recvBufStart = conn.recvBuf.len
+    pool.active = 1
+    pool.release(conn)
+    check pool.idle.len == 1
+    check conn.recvBuf.capacity == 0
+    check conn.recvBufStart == 0
+
   test "release transfers to waiter":
     let pool = makePool()
     pool.active = 2
@@ -607,6 +618,21 @@ suite "Pool release":
     check pool.waiterCount == 0
     check fut.finished
     check fut.read() == conn
+
+  test "handoff to a waiter keeps a peak-sized recvBuf":
+    # The waiter uses the conn at once; freeing it would only force a regrow.
+    let pool = makePool()
+    pool.active = 2
+    let fut = newFuture[PgConnection]("test.waiter")
+    pool.waiters.addLast(Waiter(fut: fut, cancelled: false))
+    pool.waiterCount = 1
+    let conn = mockConn()
+    conn.recvBuf.setLen(RecvBufKeepCap + 1)
+    conn.recvBufStart = conn.recvBuf.len
+    let cap = conn.recvBuf.capacity
+    pool.release(conn)
+    check fut.finished
+    check conn.recvBuf.capacity == cap
 
   test "release skips cancelled waiters and returns to idle":
     let pool = makePool()
