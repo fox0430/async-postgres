@@ -26,8 +26,11 @@ when hasAsyncDispatch and not defined(ssl):
       "the asyncdispatch test build must define `ssl` (see tests/config.nims); without it the OpenSSL path is never compiled"
   .}
 
+import std/tempfiles
+when defined(posix):
+  from std/posix import mkfifo, dup, dup2, close
+
 when hasChronos:
-  import std/tempfiles
   import ../async_postgres/pg_bearssl {.all.}
   import chronos/streams/tlsstream
   import bearssl/abi/bearssl_ssl as bssl
@@ -47,6 +50,26 @@ proc drainUntilClose(client: MockClient): Future[void] {.async.} =
     discard await drainFrontendMessage(client)
   except CatchableError:
     discard
+
+when defined(posix):
+  template capturedStderr(body: untyped): string =
+    ## What ``body`` writes to stderr.
+    let path = genTempPath("pg_stderr_", ".txt")
+    let f = open(path, fmWrite)
+    let saved = dup(2)
+    doAssert saved >= 0
+    var text = ""
+    try:
+      doAssert dup2(f.getFileHandle, 2) >= 0
+      body
+    finally:
+      stderr.flushFile()
+      discard dup2(saved, 2)
+      discard close(saved)
+      f.close()
+      text = readFile(path)
+      removeFile(path)
+    text
 
 suite "SslMode and ConnConfig defaults":
   test "ConnConfig zero init":
@@ -1505,6 +1528,35 @@ suite "Cancel over TLS":
       check code == 80877103'i32 # SSLRequest
       check after == 0 # no CancelRequest followed the refusal
       check err of PgSecurityError
+
+  when defined(posix):
+    test "a TLS session's cancel does not repeat the unused CRL notice":
+      proc attempt(mode: SslMode) {.async.} =
+        let ms = startMockServer()
+
+        proc serverSide() {.async.} =
+          let st = await ms.accept()
+          discard await readN(st, 8)
+          # The notice is due once TLS is accepted; the handshake then fails.
+          await sendBytes(st, @[byte('S')])
+          await closeClient(st)
+
+        let server = serverSide()
+        let session = sessionAt(ms.port, mode, overTls = true)
+        session.config.sslCrlFile = "/nonexistent.crl"
+        session.config.sslCrlDir = "/nonexistent"
+        try:
+          await session.cancel()
+        except PgConnectionError:
+          discard
+        await server
+        await closeServer(ms)
+
+      for mode in [sslPrefer, sslAllow, sslRequire]:
+        checkpoint "sslmode=" & $mode
+        let written = capturedStderr:
+          waitFor attempt(mode)
+        check "sslcrl" notin written
 
   test "a plaintext session's cancel sends no SSLRequest":
     # Its key already crossed the wire in the clear, as did the session.
@@ -3756,9 +3808,11 @@ suite "protocol version hint over TLS":
     checkpoint cause.msg
     check "a server or pooler that predates protocol negotiation" in cause.msg
 
-proc connectVerifyFull(host, certFile, rootFile: string): ref CatchableError =
-  ## verify-full to `host` (dialed at 127.0.0.1) trusting `rootFile`, the
-  ## server presenting `certFile`.
+proc connectVerified(
+    host, certFile, rootFile: string, mode = sslVerifyFull, crlFile = "", crlDir = ""
+): ref CatchableError =
+  ## `mode` to `host` (dialed at 127.0.0.1) trusting `rootFile`, the server
+  ## presenting `certFile`.
   doAssert ensureTestCerts(),
     "test certificates missing; install openssl and run `bash tests/gen_certs.sh`"
   var res: ref CatchableError
@@ -3770,8 +3824,10 @@ proc connectVerifyFull(host, certFile, rootFile: string): ref CatchableError =
       port: ms.port,
       user: "test",
       database: "test",
-      sslMode: sslVerifyFull,
+      sslMode: mode,
       sslRootCert: readCert(rootFile),
+      sslCrlFile: crlFile,
+      sslCrlDir: crlDir,
       connectTimeout: seconds(5),
     )
     try:
@@ -3798,6 +3854,9 @@ proc connectVerifyFull(host, certFile, rootFile: string): ref CatchableError =
 
     waitFor testBody()
   res
+
+proc connectVerifyFull(host, certFile, rootFile: string): ref CatchableError =
+  connectVerified(host, certFile, rootFile)
 
 proc canVerifyHostnames(): bool =
   ## Without these symbols verify-full by hostname fails closed.
@@ -3838,11 +3897,514 @@ suite "verify-full wildcard matching":
       when hasChronos:
         check "X509BadServerName" in err.msg
       else:
-        # OpenSSL reports only "certificate verify failed"; the same chain
-        # verifying for the other name rules out a chain failure.
         check "certificate verify failed" in err.msg
+        if x509VerifyErrorString != nil:
+          check "ostname mismatch" in err.msg # capitalised in some versions
+        # The same chain verifying for the other name rules out a chain failure.
         check connectVerifyFull("foo.full.example", "wildcard.crt", "wildcard_ca.crt") ==
           nil
+
+when defined(posix):
+  proc connectStderr(mode: SslMode, crlFile = "", crlDir = ""): string =
+    ## What a successful connect with these CRL settings writes to stderr.
+    var err: ref CatchableError
+    result = capturedStderr:
+      err = connectVerified(
+        "localhost", "server.crt", "ca.crt", mode, crlFile = crlFile, crlDir = crlDir
+      )
+    if err != nil:
+      raise err
+
+  suite "unused CRL notice":
+    test "a CRL no CA is checked with is reported on stderr":
+      const Notice = "sslcrl/sslcrldir is NOT checked"
+      check Notice in connectStderr(sslPrefer, crlFile = "/nonexistent.crl")
+      check Notice in connectStderr(sslPrefer, crlDir = "/nonexistent")
+      check Notice notin connectStderr(sslPrefer)
+
+    test "a plaintext fallback does not blame a missing CA":
+      proc attempt() {.async.} =
+        let ms = startMockServer()
+
+        proc serverSide() {.async.} =
+          let st = await ms.accept()
+          discard await readN(st, 8)
+          await sendBytes(st, @[byte('N')])
+          await closeClient(st)
+
+        let server = serverSide()
+        try:
+          let conn = await connect(
+            ConnConfig(
+              host: "127.0.0.1",
+              port: ms.port,
+              sslMode: sslPrefer,
+              sslCrlFile: "/nonexistent.crl",
+            )
+          )
+          await conn.close()
+        except PgConnectionError:
+          discard # closed during startup
+        await server
+        await closeServer(ms)
+
+      let written = capturedStderr:
+        waitFor attempt()
+      check "falling back to plaintext" in written
+      check "sslcrl" notin written
+
+when hasChronos:
+  suite "certificate revocation on chronos":
+    test "a CRL that would be checked is refused before the dial":
+      for (file, dir, key) in [("/x", "", "sslcrl"), ("", "/x", "sslcrldir")]:
+        let config = ConnConfig(
+          host: "127.0.0.1",
+          port: 1,
+          sslMode: sslVerifyCa,
+          sslRootCert: "ca",
+          sslCrlFile: file,
+          sslCrlDir: dir,
+        )
+        var msg = ""
+        try:
+          discard waitFor connect(config)
+        except PgConfigError as e:
+          msg = e.msg
+        check msg.startsWith(key & " is not supported by the chronos backend")
+else:
+  proc connectCrl(
+      crlFile = "",
+      crlDir = "",
+      certFile = "crl_server.crt",
+      rootFile = "crl_ca.crt",
+      mode = sslVerifyCa,
+  ): ref CatchableError =
+    connectVerified("localhost", certFile, rootFile, mode, crlFile, crlDir)
+
+  template withCrlDir(body: untyped) =
+    let dir {.inject.} = createTempDir("pg_crl_", "")
+    try:
+      body
+    finally:
+      removeDir(dir)
+
+  suite "certificate revocation":
+    test "an unrevoked certificate connects":
+      check connectCrl() == nil # no CRL, no check
+      let err = connectCrl(CertDir / "crl_good.pem")
+      if err != nil:
+        checkpoint err.msg
+      check err == nil
+
+    test "a revoked, missing or expired CRL entry is a PgSecurityError":
+      for (crl, reason) in [
+        ("crl_revoked.pem", "certificate revoked"),
+        ("crl_expired.pem", "CRL has expired"),
+      ]:
+        for mode in [sslRequire, sslVerifyCa]:
+          let err = connectCrl(CertDir / crl, mode = mode)
+          require err != nil
+          checkpoint err.msg
+          check err of PgSecurityError
+          check reason in err.msg
+      # A CRL of another CA says nothing about this one's certificates.
+      let other = connectCrl(
+        CertDir / "crl_good.pem", certFile = "server.crt", rootFile = "ca.crt"
+      )
+      require other != nil
+      check other of PgSecurityError
+      check "unable to get certificate CRL" in other.msg
+
+    test "a CRL no CA is checked with is not read":
+      check connectCrl("/nonexistent.crl", mode = sslPrefer) == nil
+
+    test "an unreadable CRL fails closed, unlike libpq":
+      # A certificate file is no CRL either.
+      for path in ["/nonexistent.crl", CertDir / "crl_ca.crt"]:
+        let err = connectCrl(path)
+        require err != nil
+        checkpoint err.msg
+        check err of PgSecurityError
+        check path in err.msg
+        # It may be mid-replacement: a retry loop or a pool must not stop.
+        check retryAdvice(err) != raStop
+        if defined(posix) and path == "/nonexistent.crl":
+          check "No such file" in err.msg
+
+    test "a directory as sslCrlFile is named as one":
+      withCrlDir:
+        let err = connectCrl(dir)
+        require err != nil
+        check err of PgSecurityError
+        check "is a directory (sslcrldir takes one)" in err.msg
+
+    when defined(posix):
+      test "a FIFO is refused, not opened":
+        withCrlDir:
+          let path = dir / "0123abcd.r0"
+          require mkfifo(path.cstring, 0o600) == 0
+          let link = dir / "link.crl"
+          createSymlink(path, link)
+          for err in [connectCrl(path), connectCrl(link), connectCrl(crlDir = dir)]:
+            require err != nil
+            checkpoint err.msg
+            check err of PgSecurityError
+            check "not a regular file" in err.msg
+
+    test "the file is read again on each connection":
+      withCrlDir:
+        let path = dir / "current.crl"
+        writeFile(path, "")
+        check connectCrl(path) of PgSecurityError
+        copyFile(CertDir / "crl_good.pem", path)
+        check connectCrl(path) == nil
+        copyFile(CertDir / "crl_revoked.pem", path)
+        check connectCrl(path) of PgSecurityError
+
+    test "a certificate in the CRL file is not trusted":
+      withCrlDir:
+        let path = dir / "mixed.pem"
+        writeFile(path, readCert("crl_ca.crt") & readCert("crl_good.pem"))
+        check connectCrl(path) == nil
+        check connectCrl(path, rootFile = "wrong_ca.crt") of PgSecurityError
+
+    test "sslCrlDir reads the hashed CRLs, and is no CA directory":
+      withCrlDir:
+        let missing = connectCrl(crlDir = dir / "none")
+        require missing != nil
+        check missing of PgSecurityError
+        check "none" in missing.msg
+        check "Additional info" notin missing.msg # the path again
+        check retryAdvice(missing) != raStop
+        # Not a hashed CRL name.
+        copyFile(CertDir / "crl_good.pem", dir / "good.pem")
+        copyFile(CertDir / "crl_ca.crt", dir / "0123abcd.0")
+        let empty = connectCrl(crlDir = dir)
+        require empty != nil
+        check empty of PgSecurityError
+        check dir in empty.msg
+        check "openssl rehash" in empty.msg
+        # A hashed name that cannot be read is no naming problem.
+        writeFile(dir / "0123abcd.r1", "broken")
+        let broken = connectCrl(crlDir = dir)
+        require broken != nil
+        checkpoint broken.msg
+        check broken of PgSecurityError
+        check "0123abcd.r1" in broken.msg
+        check "openssl rehash" notin broken.msg
+        # Nor is it skipped beside a good one: it may be the CA's newer CRL.
+        copyFile(CertDir / "crl_good.pem", dir / "0123abcd.r0")
+        let stale = connectCrl(crlDir = dir)
+        require stale != nil
+        check stale of PgSecurityError
+        check "0123abcd.r1" in stale.msg
+        check retryAdvice(stale) != raStop
+        removeFile(dir / "0123abcd.r1")
+        let good = connectCrl(crlDir = dir)
+        if good != nil:
+          checkpoint good.msg
+        check good == nil
+        check connectCrl(crlDir = dir, rootFile = "wrong_ca.crt") of PgSecurityError
+        copyFile(CertDir / "crl_revoked.pem", dir / "0123abcd.r0")
+        check connectCrl(crlDir = dir) of PgSecurityError
+
+    when defined(posix):
+      test "a symlinked sslCrlDir is resolved before its CRLs are listed":
+        withCrlDir:
+          createDir(dir / "v1")
+          createSymlink(dir / "v1", dir / "current")
+          copyFile(CertDir / "crl_good.pem", dir / "v1" / "0123abcd.r0")
+          check connectCrl(crlDir = dir / "current") == nil
+          # The path opened is the real one, which a switch cannot redirect.
+          writeFile(dir / "v1" / "0123abcd.r0", "broken")
+          let err = connectCrl(crlDir = dir / "current")
+          require err != nil
+          checkpoint err.msg
+          check err of PgSecurityError
+          check "v1" / "0123abcd.r0" in err.msg
+
+    test "a broken CRL is not hidden by the CA's older one in sslCrlFile":
+      withCrlDir:
+        # Another CA's good one is no reason to skip it.
+        copyFile(CertDir / "crl_good.pem", dir / "89abcdef.r0")
+        let revoked = readCert("crl_revoked.pem")
+        writeFile(dir / "0123abcd.r0", revoked[0 ..< revoked.len div 2])
+        let err = connectCrl(CertDir / "crl_good.pem", dir)
+        require err != nil
+        check err of PgSecurityError
+        check "0123abcd.r0" in err.msg
+
+    test "a CRL with a damaged BEGIN or END line is refused, not skipped":
+      withCrlDir:
+        const Header = "-----BEGIN X509 CRL-----"
+        const Footer = "-----END X509 CRL-----"
+        let path = dir / "chain.pem"
+        let good = readCert("crl_good.pem")
+        let revoked = readCert("crl_revoked.pem")
+        require Header in revoked and Footer in revoked
+        var damaged = @[
+          revoked.replace(Header, "-----BEGIN CRL-----"),
+          revoked.replace(Header, "-----BEGIN CERTIFICATE REVOCATION LIST-----").replace(
+            Footer, "-----END CERTIFICATE REVOCATION LIST-----"
+          ),
+          revoked.replace(Header, "----- BEGIN X509 CRL -----").replace(Footer, ""),
+          revoked.replace(Header, "BEGIN X509 CRL-----").replace(Footer, ""),
+          revoked.replace(Header, "----BEGIN X509 CRL-----"),
+          revoked.replace(Header, "-----BEGIN X509 "),
+          revoked.replace(Header, ""),
+          revoked.replace(Footer, ""),
+          # Both lines damaged alike.
+          revoked.replace("-----BEGIN", "> -----BEGIN").replace(
+            "-----END", "> -----END"
+          ),
+          # Mislabelled as well, and quoted on every line.
+          revoked.replace("X509 CRL", "CRL").strip.indent(1, "> ") & "\n",
+          revoked.replace("X509 CRL", "CERTIFICATE REVOCATION LIST").strip.indent(
+            1, "> "
+          ) & "\n",
+          revoked.strip.indent(1, ">") & "\n",
+          revoked.replace("-----", "\u2014\u2014"),
+          revoked.replace("BEGIN", "Begin").replace("END", "End"),
+        ]
+        for cut in [1, 5, 8, 16, Header.len - 1, Header.len]:
+          damaged.add Header[0 ..< cut]
+        for broken in damaged:
+          writeFile(path, good & broken)
+          let err = connectCrl(path)
+          checkpoint broken
+          require err != nil
+          checkpoint err.msg
+          check err of PgSecurityError
+          check "only 1 of 2 CRLs could be read" in err.msg
+
+    test "a CRL without its BEGIN and END lines is refused, not skipped":
+      withCrlDir:
+        const Header = "-----BEGIN X509 CRL-----\n"
+        const Footer = "-----END X509 CRL-----\n"
+        let path = dir / "bare.pem"
+        let good = readCert("crl_good.pem").replace("\r\n", "\n")
+        let revoked = readCert("crl_revoked.pem").replace("\r\n", "\n")
+        let bare = revoked.replace(Header, "").replace(Footer, "")
+        # Joined to the CRL before it, after it, and before it.
+        for (text, lineNo) in [
+          (good.replace(Footer, "") & bare & Footer, good.countLines - 1),
+          (good & bare, good.countLines),
+          (bare & good, 1),
+        ]:
+          checkpoint text
+          writeFile(path, text)
+          let err = connectCrl(path)
+          require err != nil
+          checkpoint err.msg
+          check err of PgSecurityError
+          check "only 1 of 2 CRLs could be read" in err.msg
+          # Only its place: the file may be a private key set by mistake.
+          check "unexpected base64 on line " & $lineNo in err.msg
+          check bare.splitLines[0] notin err.msg
+
+    test "a private key as sslCrlFile is not quoted":
+      withCrlDir:
+        const Header = "-----BEGIN PRIVATE KEY-----"
+        let path = dir / "key.pem"
+        let key = readCert("server.key").replace("\r\n", "\n")
+        require Header in key
+        let body = key.splitLines[1]
+        # The BEGIN line lost, and run into the body.
+        for text in [key.replace(Header & "\n", ""), key.replace(Header & "\n", Header)]:
+          writeFile(path, text)
+          let err = connectCrl(path)
+          require err != nil
+          checkpoint err.msg
+          check err of PgSecurityError
+          check body[0 ..< 8] notin err.msg
+        # The closing dashes lost too, whatever the END line looks like.
+        for sep in ["", " "]:
+          for text in [
+            "-----BEGIN EC PRIVATE KEY" & sep & body & "\n",
+            "-----BEGIN EC PRIVATE KEY" & sep & body & "-----END EC PRIVATE KEY\n",
+          ]:
+            writeFile(path, text)
+            let err = connectCrl(path)
+            require err != nil
+            checkpoint err.msg
+            check err of PgSecurityError
+            check "unrecognised line \"-----BEGIN EC PRIVATE" in err.msg
+            check body[0 ..< 8] notin err.msg
+
+    test "a CRL in DER is refused, naming the conversion":
+      withCrlDir:
+        let path = dir / "ca.crl"
+        var body = ""
+        for line in readCert("crl_good.pem").splitLines:
+          if not line.startsWith("-----"):
+            body.add line.strip
+        writeFile(path, decode(body))
+        let err = connectCrl(path)
+        require err != nil
+        checkpoint err.msg
+        check err of PgSecurityError
+        check "openssl crl -inform DER" in err.msg
+
+    test "a PKCS#7 block, which may hold CRLs, is refused, not skipped":
+      withCrlDir:
+        let path = dir / "p7.pem"
+        for label in ["PKCS7", "PKCS #7 SIGNED DATA", "CMS"]:
+          let begin = "-----BEGIN " & label & "-----"
+          writeFile(
+            path,
+            readCert("crl_good.pem") & begin & "\nMAA=\n-----END " & label & "-----\n",
+          )
+          let err = connectCrl(path)
+          checkpoint label
+          require err != nil
+          checkpoint err.msg
+          check err of PgSecurityError
+          check begin in err.msg
+
+    test "an indented CRL is refused, naming its BEGIN line":
+      withCrlDir:
+        let path = dir / "indented.pem"
+        writeFile(path, readCert("crl_good.pem").indent(2))
+        let err = connectCrl(path)
+        require err != nil
+        checkpoint err.msg
+        check err of PgSecurityError
+        check "unrecognised line \"  -----BEGIN X509 CRL-----\"" in err.msg
+
+    test "the line that made a CRL file unreadable is named":
+      withCrlDir:
+        let path = dir / "odd.pem"
+        writeFile(path, readCert("crl_good.pem") & "-----BEGIN Root CA-----\n")
+        let err = connectCrl(path)
+        require err != nil
+        checkpoint err.msg
+        check err of PgSecurityError
+        check "unrecognised line \"-----BEGIN Root CA-----\"" in err.msg
+
+    test "text around the CRLs is no damage":
+      withCrlDir:
+        let path = dir / "commented.pem"
+        let good = readCert("crl_good.pem")
+        for (before, after) in [
+          (
+            "# --- BEGIN root CA ---\nCertificate Revocation List (CRL):\n----------\n",
+            "\n----------\n",
+          ),
+          ("Issuer: Foo -- VENDOR CA\n", ""),
+          ("--- BEGIN root CA ---\n", "---- END OF FILE ----\n"),
+          ("The X509 CRL begins below - and ends there\n", ""),
+          ("0123456789abcdef".repeat(4) & "\n", "=".repeat(64) & "\n"),
+          # base64 SHA-384 and SHA-512
+          (
+            "OLBgp1GsljhM2TJ+sbHjaiH9txEUvgdDTAzHv2P24donTt6/529l+9Ua0vFImLlb\n",
+            "z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwv" &
+              "Y7kxvUdBeoGlODJ6+SfaPg==\n",
+          ),
+          (
+            "",
+            "-----BEGIN PGP SIGNATURE-----\n\niQEz\n=abcd\n-----END PGP SIGNATURE-----\n",
+          ),
+          ("# Begin X509 CRL for Root CA\n", "# End X509 CRL for Root CA\n"),
+          ("# --- Begin X509 CRL ---\nIssuer: Root CA\n", "# --- End X509 CRL ---\n"),
+          ("# Begin CRL for Root CA\n", "# End CRL for Root CA\n"),
+          (
+            "# Begin X509 CRL for Root CA\n# SHA384: " &
+              "OLBgp1GsljhM2TJ+sbHjaiH9txEUvgdDTAzHv2P24donTt6/529l+9Ua0vFImLlb\n",
+            "",
+          ),
+          # Both decode to the start of a DER sequence, but one too short.
+          ("# Begin CRL for Root CA\n# Contact: MAINTAINER@example.com\n", ""),
+          ("MBhgp1GsljhM2TJ+sbHjaiH9txEUvgdDTAzHv2P24donTt6/529l+9Ua0vFImLlb\n", ""),
+          ("# Backend X509 CRL\n", "# Append X509 CRL here\n"),
+          ("", "-\n"),
+          ("", "---\n"),
+          ("", "-----\n\n"),
+          ("-----BEGIN DH PARAMETERS-----\nMAA=\n-----END DH PARAMETERS-----\n", ""),
+          (readCert("server.key"), readCert("crl_ca.crt")),
+        ]:
+          writeFile(path, before & good & after)
+          let err = connectCrl(path)
+          checkpoint before & "..." & after
+          if err != nil:
+            checkpoint err.msg
+          check err == nil
+
+    test "blanks inside the body lines are no second CRL":
+      withCrlDir:
+        let path = dir / "spaced.pem"
+        for blank in [" ", "\t"]:
+          var text = ""
+          for line in readCert("crl_good.pem").splitLines:
+            if line.len > 6 and not line.startsWith("-----"):
+              text.add line[0 ..< 5] & blank & line[5 .. ^1] & "\n"
+            else:
+              text.add line & "\n"
+          writeFile(path, text)
+          let err = connectCrl(path)
+          if err != nil:
+            checkpoint err.msg
+          check err == nil
+
+    test "an oversized CRL file is refused, not read":
+      withCrlDir:
+        let path = dir / "huge.pem"
+        let f = open(path, fmWrite)
+        f.write(readCert("crl_good.pem"))
+        f.setFilePos(64 * 1024 * 1024)
+        f.write("\n")
+        f.close()
+        let err = connectCrl(path)
+        require err != nil
+        checkpoint err.msg
+        check err of PgSecurityError
+        check "exceeds the size limit" in err.msg
+
+    test "every certificate in the chain is checked, not only the server's":
+      withCrlDir:
+        let path = dir / "chain.pem"
+        let inter = readCert("crl_inter.pem")
+        for (crls, reason) in [
+          (readCert("crl_good.pem") & inter, ""),
+          (readCert("crl_inter_revoked.pem") & inter, "certificate revoked"),
+          (inter, "unable to get certificate CRL"), # none from the root
+        ]:
+          writeFile(path, crls)
+          let err = connectCrl(path, certFile = "crl_chain.crt")
+          if err != nil:
+            checkpoint err.msg
+          if reason.len == 0:
+            check err == nil
+          else:
+            require err != nil
+            check err of PgSecurityError
+            check reason in err.msg
+
+    test "the same CRL twice is accepted":
+      withCrlDir:
+        let good = readCert("crl_good.pem")
+        let path = dir / "twice.pem"
+        writeFile(path, good & good)
+        copyFile(CertDir / "crl_good.pem", dir / "0123abcd.r0")
+        check connectCrl(path, dir) == nil
+        # What follows a repeated one is still read.
+        let revoked = readCert("crl_revoked.pem")
+        writeFile(path, good & good & revoked[0 ..< revoked.len div 2])
+        let err = connectCrl(path)
+        require err != nil
+        checkpoint err.msg
+        check "only 2 of 3 CRLs could be read" in err.msg
+
+    test "a file that breaks after its first CRL is refused":
+      withCrlDir:
+        # OpenSSL has added the first one by the time it meets the break.
+        copyFile(CertDir / "crl_good.pem", dir / "89abcdef.r0")
+        let revoked = readCert("crl_revoked.pem")
+        let path = dir / "0123abcd.r0"
+        writeFile(path, readCert("crl_good.pem") & revoked[0 ..< revoked.len div 2])
+        for err in [connectCrl(crlDir = dir), connectCrl(path)]:
+          require err != nil
+          check err of PgSecurityError
+          check "0123abcd.r0" in err.msg
 
 suite "sslrootcert=system handshake":
   test "SSL_CERT_FILE's roots verify the server":

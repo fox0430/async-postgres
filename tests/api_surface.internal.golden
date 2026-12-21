@@ -193,6 +193,7 @@ async_postgres/pg_connection/simple_query.nim	reclaimRetiredInScope
 async_postgres/pg_connection/simple_query.nim	retireOnTimeout
 async_postgres/pg_connection/simple_query.nim	tracedSimpleExec
 async_postgres/pg_connection/simple_query.nim	waitKeepingOutcome
+async_postgres/pg_connection/ssl.nim	checkCrlFunctionsPresent
 async_postgres/pg_connection/ssl.nim	checkTlsVersionBoundsSupported
 async_postgres/pg_connection/ssl.nim	negotiateSSL
 async_postgres/pg_connection/ssl.nim	sniName
@@ -266,6 +267,7 @@ async_postgres/pg_connection/types.nim	cancelKey
 async_postgres/pg_connection/types.nim	cancelTarget
 async_postgres/pg_connection/types.nim	checkBorrowable
 async_postgres/pg_connection/types.nim	checkNotClosed
+async_postgres/pg_connection/types.nim	checkSslCrlSupported
 async_postgres/pg_connection/types.nim	checkSslMinProtocolSupported
 async_postgres/pg_connection/types.nim	checkSslVersionOrder
 async_postgres/pg_connection/types.nim	clearListenStop

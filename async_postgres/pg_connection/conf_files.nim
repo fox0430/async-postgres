@@ -28,7 +28,7 @@ from pkg/nimcrypto/utils import burnMem
 import ../pg_errors
 
 const MaxConfFileBytes* = 4 * 1024 * 1024
-  ## Cap for every configuration file read (DoS bound; cert chains fit
+  ## Default cap for a configuration file read (DoS bound; cert chains fit
   ## comfortably under this).
 
 type ConfFileFault* = enum
@@ -38,7 +38,7 @@ type ConfFileFault* = enum
   cffStat
   cffNotRegular ## A directory, FIFO, device or the like.
   cffLoosePerms ## Group or world permission bits (POSIX, when checked).
-  cffTooLarge ## Over `MaxConfFileBytes`.
+  cffTooLarge ## Over the size cap.
   cffRead
 
 proc c_ferror(f: File): cint {.importc: "ferror", header: "<stdio.h>".}
@@ -51,14 +51,14 @@ proc wipe*(s: var string) =
   if s.len > 0:
     burnMem(addr s[0], s.len)
 
-proc readCapped(f: File, sizeHint: int64): string {.raises: [IOError].} =
-  ## Read at most `MaxConfFileBytes + 1` bytes: a regular file may report
+proc readCapped(f: File, sizeHint: int64, maxBytes: int): string {.raises: [IOError].} =
+  ## Read at most `maxBytes + 1` bytes: a regular file may report
   ## `st_size == 0` and still stream content (procfs/sysfs), so `readAll`
   ## would grow unbounded. The extra byte makes oversize detectable.
   ##
   ## Grows from `sizeHint` rather than starting at the cap: `setLen` shrinks
   ## the length but not the payload, which would stay resident.
-  const limit = MaxConfFileBytes + 1
+  let limit = maxBytes + 1
   var cap =
     if sizeHint <= 0:
       4096
@@ -87,7 +87,7 @@ proc readCapped(f: File, sizeHint: int64): string {.raises: [IOError].} =
   result.setLen(total)
 
 proc readConfFile*(
-    path: string, content: var string, checkPerms = false
+    path: string, content: var string, checkPerms = false, maxBytes = MaxConfFileBytes
 ): ConfFileFault {.raises: [].} =
   ## Read the regular file at `path` into `content`. With `checkPerms`, any
   ## group or world permission bit is a fault (POSIX only: libpq skips the
@@ -110,7 +110,7 @@ proc readConfFile*(
     if checkPerms and (st.st_mode.int and (S_IRWXG or S_IRWXO).int) != 0:
       discard close(fd)
       return cffLoosePerms
-    if st.st_size > Off(MaxConfFileBytes):
+    if st.st_size > Off(maxBytes):
       discard close(fd)
       return cffTooLarge
     let flags = fcntl(fd, F_GETFL)
@@ -122,7 +122,7 @@ proc readConfFile*(
       discard close(fd)
       return cffOpen
     try:
-      content = readCapped(f, int64(st.st_size))
+      content = readCapped(f, int64(st.st_size), maxBytes)
     except IOError:
       content = ""
       return cffRead
@@ -145,15 +145,15 @@ proc readConfFile*(
             return cffRead
           return cffNotRegular
       let size = getFileSize(f)
-      if size > MaxConfFileBytes:
+      if size > maxBytes:
         return cffTooLarge
-      content = readCapped(f, size)
+      content = readCapped(f, size, maxBytes)
     except IOError:
       content = ""
       return cffRead
     finally:
       close(f)
-  if content.len > MaxConfFileBytes:
+  if content.len > maxBytes:
     # Growth after the size check (TOCTOU).
     wipe(content)
     content = ""

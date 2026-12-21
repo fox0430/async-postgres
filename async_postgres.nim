@@ -62,6 +62,10 @@
 ##                             ``sslPassword``, up to its passphrase   with PBES2, PBKDF2 (HMAC-SHA1 or
 ##                             buffer (1024 bytes)                     SHA224 to SHA512) and AES-CBC only;
 ##                                                                     ``PgConfigError`` otherwise
+## CRL file or directory       ``sslCrlFile`` / ``sslCrlDir``: read    Either is a ``PgConfigError``
+##                             on each connection and checked for      wherever a CA is checked (BearSSL
+##                             the whole chain wherever a CA is        cannot check revocation)
+##                             checked
 ## ALPN ``postgresql``         Sent unless libssl lacks                Always sent
 ##                             ``SSL_CTX_set_alpn_protos`` (then
 ##                             traditional mode sends none and
@@ -96,7 +100,7 @@
 ## unused. A DSN's ``sslrootcert=`` is read while the DSN is parsed, whatever
 ## the mode, so a missing or unreadable file is a ``PgConfigError``.
 ## ``parseDsn`` also reads libpq's default ``~/.postgresql/root.crt``,
-## ``postgresql.crt`` and ``postgresql.key`` (see ``parseDsn``).
+## ``root.crl``, ``postgresql.crt`` and ``postgresql.key`` (see ``parseDsn``).
 ## ``sslrootcert=system`` (``ConnConfig.sslRootCertSystem``) takes
 ## ``verify-full`` only, which ``parseDsn`` sets when no sslmode is given, as
 ## libpq does; both backends read the system's roots on each connection.
@@ -111,6 +115,9 @@
 ##   unless it is libpq's default ``postgresql.crt``, which libpq drops silently
 ## - TLS version bounds in a build without TLS, which connects in plaintext
 ##   under ``sslmode=prefer`` / ``allow``
+## - ``sslCrlFile`` or ``sslCrlDir`` set on a connection that negotiates TLS
+##   but checks no CA, so that revocation is not checked either, or in a build
+##   without TLS, which connects in plaintext
 ## - ``channel_binding=prefer`` passing over an offered SCRAM-SHA-256-PLUS for
 ##   lack of a server certificate (written once startup completes)
 ## - temp-file cleanup failures

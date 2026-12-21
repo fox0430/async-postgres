@@ -5,7 +5,8 @@ import std/[os, osproc]
 const RequiredCertFiles = [
   "ca.crt", "server.crt", "server.key", "wrong_ca.crt", "wrong_ca.key", "encrypted.key",
   "server.enc.key", "ca.trusted.crt", "wrong_ca.rsa.key", "ec.key", "wildcard_ca.crt",
-  "wildcard.crt",
+  "wildcard.crt", "crl_ca.crt", "crl_server.crt", "crl_good.pem", "crl_revoked.pem",
+  "crl_expired.pem", "crl_chain.crt", "crl_inter.pem", "crl_inter_revoked.pem",
 ]
 
 const CertDir* = currentSourcePath().parentDir / "certs"

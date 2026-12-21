@@ -229,8 +229,6 @@ suite "parseDsn: environment variables":
 
   test "a libpq keyword asking for an unapplied check is rejected":
     for (name, val) in [
-      ("PGSSLCRL", "/crl.pem"),
-      ("PGSSLCRLDIR", "/crl"),
       ("PGREQUIREPEER", "postgres"),
       ("PGSSLCERTMODE", "require"),
       ("PGSSLMAXPROTOCOLVERSION", "TLSv1.1"),
@@ -771,7 +769,7 @@ search_path=app
         ("[a]\n\nservice=b\n", "nested service specifications not supported"),
         ("[a]\nldap://h/x?y\n", "LDAP lookup is not supported"),
         ("[a]\nport=nope\n", "service file \"" & file & "\", line 2: "),
-        ("[a]\nsslcrl=/c\n", "sslcrl is not supported"),
+        ("[a]\nrequirepeer=x\n", "requirepeer is not supported"),
         ("[a]\ntcp_user_timeout=x\n", "invalid tcp_user_timeout value"),
         ("[a]\nmax_protocol_version=2.0\n", "invalid max_protocol_version value"),
       ]:
@@ -859,7 +857,6 @@ suite "parseDsn: libpq keywords this client lacks, in the string":
 
   test "one asking for a check this client would not make is rejected":
     for (dsn, key) in [
-      ("host=h sslcrl=/crl.pem", "sslcrl"),
       ("host=h requirepeer=postgres", "requirepeer"),
       ("postgresql://h/db?sslcertmode=require", "sslcertmode"),
       ("host=h gssencmode=require", "gssencmode"),
@@ -969,7 +966,8 @@ suite "parseDsn: libpq keywords this client lacks, in the string":
     let dup =
       parseDsn("host=h gssencmode=require gssencmode=disable", environment = false)
     check dup.extraParams.len == 0
-    check parseDsn("host=h sslcrl=/x sslcrl=", environment = false).extraParams.len == 0
+    check parseDsn("host=h requirepeer=x requirepeer=", environment = false).extraParams.len ==
+      0
     # So does any other key: an earlier invalid value is never read.
     check parseDsn("host=h sslmode=bogus sslmode=require", environment = false).sslMode ==
       sslRequire
@@ -980,8 +978,8 @@ suite "parseDsn: libpq keywords this client lacks, in the string":
       environment = false,
     ).extraParams.len == 0
     # The last one can still reject.
-    check parseError("host=h sslcrl= sslcrl=/x", DsnEnv()) ==
-      "sslcrl is not supported by this client"
+    check parseError("host=h requirepeer= requirepeer=x", DsnEnv()) ==
+      "requirepeer is not supported by this client"
     # The last sslcertmode decides whether a variable's certificate is read.
     withTempDir:
       let cert = dir / "c.pem"
@@ -1020,6 +1018,25 @@ template withTlsHome(body: untyped) =
 proc writeKey(path: string, pem = "key") =
   writeFile(path, pem)
   setFilePermissions(path, {fpUserRead, fpUserWrite})
+
+proc crlFileOf(dsn: string, env: DsnEnv, origin = ""): string =
+  ## The parsed `sslCrlFile`, or on chronos, which refuses it where a CA is
+  ## checked, `origin`'s prefix on that error.
+  when hasChronos:
+    let msg = parseError(dsn, env)
+    check msg.endsWith(
+      "sslcrl is not supported by the chronos backend (BearSSL cannot check revocation)"
+    )
+    check msg.startsWith(origin)
+    msg
+  else:
+    parseDsnWith(dsn, env).sslCrlFile
+
+proc isCrl(got, want: string): bool =
+  when hasChronos:
+    true # `crlFileOf` checked the refusal
+  else:
+    got == want
 
 proc defaultOrigin(path: string): string =
   "default file \"" & path & "\": "
@@ -1064,26 +1081,71 @@ suite "parseDsn: libpq's default TLS files":
       check msg.count(tls / "root.crt") == 1
       check parseDsnWith("host=h", env).sslRootCert == "" # prefer: unread
 
-  test "root.crl is rejected whenever a CA is checked":
-    # libpq checks revocation against it with any CA; this client cannot.
+  test "root.crl is the CRL whenever a CA is checked":
     withTlsHome:
-      writeFile(tls / "root.crl", "crl")
-      check parseDsnWith("host=h sslmode=require", env).sslRootCert == ""
-      check parseDsnWith("host=h sslmode=prefer", env).sslRootCert == ""
-      # With no CA at all, verify-* fails on that at connect, as in libpq.
-      check parseDsnWith("host=h sslmode=verify-full", env).sslRootCert == ""
+      let crl = tls / "root.crl"
+      writeFile(crl, "crl")
+      # No CA: nothing is checked, or verify-* fails on that at connect.
+      for mode in ["prefer", "require", "verify-full"]:
+        check parseDsnWith("host=h sslmode=" & mode, env).sslCrlFile == ""
       let ca = dir / "ca.pem"
       writeFile(ca, "ca")
-      let msg =
-        defaultOrigin(tls / "root.crl") & "sslcrl is not supported by this client"
-      check parseError(
-        "host=h sslmode=require", fakeEnv([userDirVar(dir), ("PGSSLROOTCERT", ca)])
-      ) == msg
-      check parseError("host=h sslmode=verify-full sslrootcert=" & dsnQuote(ca), env) ==
-        msg
+      check crlFileOf(
+        "host=h sslmode=require",
+        fakeEnv([userDirVar(dir), ("PGSSLROOTCERT", ca)]),
+        defaultOrigin(crl),
+      )
+        .isCrl(crl)
+      check crlFileOf(
+        "host=h sslmode=verify-full sslrootcert=" & dsnQuote(ca),
+        env,
+        defaultOrigin(crl),
+      )
+        .isCrl(crl)
       # An empty sslcrl means the default, as in libpq.
       writeFile(tls / "root.crt", "ca")
-      check parseError("host=h sslmode=verify-ca sslcrl=", env) == msg
+      check crlFileOf("host=h sslmode=verify-ca sslcrl=", env, defaultOrigin(crl)).isCrl(
+        crl
+      )
+
+  test "sslcrl or sslcrldir set anywhere replaces root.crl":
+    withTlsHome:
+      writeFile(tls / "root.crt", "ca")
+      writeFile(tls / "root.crl", "crl")
+      check crlFileOf("host=h sslmode=require sslcrl=/mine.crl", env).isCrl("/mine.crl")
+      check crlFileOf(
+        "host=h sslmode=require",
+        fakeEnv([userDirVar(dir), ("PGSSLCRL", "/env.crl")]),
+        "PGSSLCRL: ",
+      )
+        .isCrl("/env.crl")
+      let dirEnv = fakeEnv([userDirVar(dir), ("PGSSLCRLDIR", "/crls")])
+      when hasChronos:
+        check parseError("host=h sslmode=require", dirEnv).startsWith(
+          "PGSSLCRLDIR: sslcrldir is not supported by the chronos backend"
+        )
+      else:
+        let cfg = parseDsnWith("host=h sslmode=require", dirEnv)
+        check cfg.sslCrlDir == "/crls"
+        check cfg.sslCrlFile == ""
+
+  test "a refused CRL is blamed on the keyword the error names":
+    withTlsHome:
+      writeFile(tls / "root.crt", "ca")
+      let both = fakeEnv([userDirVar(dir), ("PGSSLCRLDIR", "/crls")])
+      let got = crlFileOf("host=h sslmode=require sslcrl=/mine.crl", both, "sslcrl ")
+      check got.isCrl("/mine.crl")
+
+  test "a CRL that checks nothing parses on both backends":
+    for dsn in [
+      "host=h sslcrl=/x sslcrldir=/d", "host=h sslmode=require sslcrl=/x sslcrldir=/d",
+      "postgresql://h/db?sslmode=disable&sslcrl=/x&sslcrldir=/d",
+    ]:
+      let cfg = parseDsnWith(dsn, DsnEnv())
+      check cfg.sslCrlFile == "/x"
+      check cfg.sslCrlDir == "/d"
+      check cfg.extraParams.len == 0
+    check parseError("host=h sslcrl=/a\0b", DsnEnv()) != ""
 
   test "sslrootcert=system reads neither root.crt nor root.crl, but the client certificate":
     # libpq loads the default verify paths in place of both root files.
@@ -1098,6 +1160,7 @@ suite "parseDsn: libpq's default TLS files":
       ]:
         check spelling.sslRootCertSystem
         check spelling.sslRootCert == ""
+        check spelling.sslCrlFile == ""
         check spelling.sslCert == "cert"
         check spelling.sslKey == "key"
 
@@ -1229,12 +1292,16 @@ suite "parseDsn: libpq's default TLS files":
       writeFile(tls / "root.crt", "ca")
       writeFile(tls / "root.crl", "crl")
       writeFile(tls / "postgresql.crt", "cert")
+      writeKey(tls / "postgresql.key")
       let unix = parseDsnWith("host=/run/pg sslmode=require", env)
       check unix.sslRootCert == ""
       check unix.sslCert == ""
+      check unix.sslCrlFile == ""
       # A TCP host among them is enough, as for libpq's later attempts.
-      check parseError("host=/run/pg,h sslmode=require", env) ==
-        defaultOrigin(tls / "root.crl") & "sslcrl is not supported by this client"
+      check crlFileOf(
+        "host=/run/pg,h sslmode=require", env, defaultOrigin(tls / "root.crl")
+      )
+        .isCrl(tls / "root.crl")
 
   test "a service file's sslpassword goes with the default key":
     withTlsHome:

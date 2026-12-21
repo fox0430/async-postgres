@@ -466,7 +466,7 @@ proc hostConfig(config: ConnConfig, entry: HostEntry, validated = false): ConnCo
   # negative timeout footgun) or have certs silently dropped by a successful
   # sslAllow plaintext attempt.
   if not validated:
-    # The TLS minimum is checked against `entry` below.
+    # The TLS minimum and the CRL settings are checked against `entry` below.
     validateConnSettings(result)
     validateClientCertConfig(result)
     validateRootCertConfig(result)
@@ -480,6 +480,8 @@ proc hostConfig(config: ConnConfig, entry: HostEntry, validated = false): ConnCo
       validateVerifyFullHost(result, entry.effectiveHost)
       if result.tlsFirst(overTcp = true):
         checkSslMinProtocolSupported(result)
+        checkSslCrlSupported(result)
+        checkCrlFunctionsPresent(result)
         checkTlsVersionBoundsSupported(result)
 
   if entry.hostaddr.len > 0 and entry.hostaddr[0] == '/':

@@ -626,6 +626,10 @@ proc applyParam(result: var ConnConfig, key, val: string) =
         seconds(secs)
   of "sslrootcert":
     result.sslRootCert = readPemFileParam(val, "sslrootcert")
+  of "sslcrl":
+    result.sslCrlFile = val
+  of "sslcrldir":
+    result.sslCrlDir = val
   of "sslcert", "sslkey":
     # The sslmode-compatibility check is deferred to `validateClientCertConfig`:
     # a field-by-field `applyParam` caller may set sslcert before sslmode.
@@ -1151,14 +1155,17 @@ proc rejectRawNul(config: ConnConfig) =
     inc h
   # A DSN path was checked before its file read; this catches a hand-built config.
   rejectRawNulField("sslrootcert", config.sslRootCert)
+  rejectRawNulField("sslcrl", config.sslCrlFile)
+  rejectRawNulField("sslcrldir", config.sslCrlDir)
   rejectRawNulField("sslcert", config.sslCert)
   rejectRawNulField("sslkey", config.sslKey)
   rejectRawNulField("sslpassword", config.sslPassword)
   rejectRawNulField("passfile", config.passFile)
 
 proc validateConnSettings*(config: var ConnConfig) =
-  ## ``validateConnConfig`` without its check of the TLS minimum against
-  ## ``config.hosts``, for a dial whose host they need not list. Sibling-only.
+  ## ``validateConnConfig`` without its checks of the TLS minimum and the
+  ## CRL settings against ``config.hosts``, for a dial whose host they need not
+  ## list. Sibling-only.
   rejectRawNul(config)
   if config.credentialsProvider != nil and config.password.len > 0:
     raise newException(
@@ -1268,11 +1275,13 @@ proc validateConnConfig*(config: var ConnConfig) =
   ## ``password`` is rejected: which one is sent would not show. So are a
   ## ``minProtocolVersion`` above ``maxProtocolVersion``, an
   ## ``sslMinProtocolVersion`` above ``sslMaxProtocolVersion`` (or one chronos
-  ## cannot reach, with the exceptions listed at that field) and an
+  ## cannot reach, with the exceptions listed at that field), a CRL chronos
+  ## would have to check and an
   ## ``extraParams`` name starting with ``_pq_.``.
   validateConnSettings(config)
   if config.tlsFirst:
     checkSslMinProtocolSupported(config)
+    checkSslCrlSupported(config)
 
 proc initConnConfig*(
     host = DefaultHost,
@@ -1309,6 +1318,8 @@ proc initConnConfig*(
     sslMinProtocolVersion = none(SslProtocolVersion),
     sslMaxProtocolVersion = none(SslProtocolVersion),
     sslPassword = "",
+    sslCrlFile = "",
+    sslCrlDir = "",
 ): ConnConfig =
   ## Create a connection configuration with sensible defaults.
   ## For DSN-based configuration, use `parseDsn` instead. Unlike `parseDsn`,
@@ -1335,6 +1346,8 @@ proc initConnConfig*(
     sslNegotiation: sslNegotiation,
     sslRootCert: sslRootCert,
     sslRootCertSystem: sslRootCertSystem,
+    sslCrlFile: sslCrlFile,
+    sslCrlDir: sslCrlDir,
     sslCert: sslCert,
     sslKey: sslKey,
     sslPassword: sslPassword,
@@ -1437,7 +1450,7 @@ proc libpqOnly(key, val: string): LibpqOnly =
   ## An empty value (never a variable's, which counts as unset) is stored by
   ## libpq, which refuses it for an enum option.
   case key
-  of "sslcrl", "sslcrldir", "requirepeer":
+  of "requirepeer":
     if val.len == 0: loIgnore else: loReject
   of "sslcertmode":
     case val
@@ -1633,6 +1646,7 @@ when hasTls: # the only caller reads them under hasTls
       named: openArray[DsnItem],
       noClientCert: bool,
       certOrigin: var string,
+      crlOrigin: var string,
   ) =
     ## libpq's default TLS files under the user's ``dir`` (``initialize_SSL``),
     ## each read only where the sslmode uses it and no file was named for it:
@@ -1656,13 +1670,13 @@ when hasTls: # the only caller reads them under hasTls
         let path = confPath(base, "root.crt")
         if confFileStats(path): # libpq: a file it cannot stat is not there
           config.sslRootCert = read(path, "sslrootcert")
-      if config.sslRootCert.len > 0:
-        # libpq checks revocation against it whatever the CA; this client cannot.
-        # With no CA, verify-* fails on that first, at connect.
+      if config.sslRootCert.len > 0 and config.sslCrlFile.len == 0 and
+          config.sslCrlDir.len == 0:
+        # As in libpq, whatever the CA.
         let path = confPath(base, "root.crl")
         if confFileStats(path):
-          raise newException(PgConfigError, "sslcrl is not supported by this client")
-            .withOrigin(defaultFileOrigin(path))
+          config.sslCrlFile = path
+          crlOrigin = defaultFileOrigin(path)
     if config.sslMode in {sslDisable, sslAllow} or noClientCert:
       return
     if config.sslCert.len == 0:
@@ -1707,6 +1721,7 @@ proc applyFields(f: DsnFields, defaultsDir = ""): ConnConfig =
   var maxVersion = none(DsnItem)
   var sslVersionOrigins: array[2, string] # of ssl_min/max_protocol_version
   var channelBindingOrigin, requireAuthOrigin = ""
+  var crlFileOrigin, crlDirOrigin = "" # sslcrl's may be the default root.crl
   for it in f.items:
     case it.key
     of "service":
@@ -1740,6 +1755,10 @@ proc applyFields(f: DsnFields, defaultsDir = ""): ConnConfig =
       # Read once the hosts and keepalives are known, as libpq reads it.
       tcpUserTimeout = some(it)
       continue
+    of "sslcrl":
+      crlFileOrigin = it.origin
+    of "sslcrldir":
+      crlDirOrigin = it.origin
     of "sslcert", "sslkey", "sslrootcert":
       if it.key == "sslrootcert" and it.val == "system":
         # libpq's system trust store, never a file wherever it comes from.
@@ -1889,7 +1908,16 @@ proc applyFields(f: DsnFields, defaultsDir = ""): ConnConfig =
   when hasTls:
     # libpq starts no TLS over a Unix socket, so reads none of them there.
     if defaultsDir.len > 0 and not result.hosts.allIt(isUnixSocket(it.dialAddr)):
-      result.readDefaultTlsFiles(defaultsDir, tlsFiles, noClientCert.isSome, certOrigin)
+      result.readDefaultTlsFiles(
+        defaultsDir, tlsFiles, noClientCert.isSome, certOrigin, crlFileOrigin
+      )
+  try:
+    # After the default files, which may add the CA or the CRL.
+    if result.tlsFirst:
+      checkSslCrlSupported(result)
+  except PgConfigError as e:
+    # The error names sslcrl when both are set.
+    raise e.withOrigin(if result.sslCrlFile.len > 0: crlFileOrigin else: crlDirOrigin)
   # A variable's file goes unread under disable/allow, so an sslmode fault
   # is the string's file meeting that sslmode; a pairing fault is the files'.
   let paired = (result.sslCert.len > 0) == (result.sslKey.len > 0)
@@ -1966,9 +1994,15 @@ proc parseDsn*(dsn: string, environment = true): ConnConfig =
   ## ``postgresql.crt`` and ``postgresql.key``. A named file that is not there
   ## is not replaced by the default one, and a named ``sslkey`` goes with the
   ## default ``postgresql.crt``, both as in libpq. None is read when every host
-  ## is a Unix socket, where libpq starts no TLS. A ``root.crl`` there is a
-  ## ``PgConfigError`` whenever a CA is checked: libpq checks revocation
-  ## against it, which this client cannot. An empty ``sslrootcert``,
+  ## is a Unix socket, where libpq starts no TLS. Where a CA is checked and
+  ## neither ``sslcrl`` nor ``sslcrldir`` is set, a ``root.crl`` there when
+  ## the string is parsed is the ``sslcrl`` (libpq looks on each connection, so
+  ## parse again after adding or removing one). With no CA by then it is not
+  ## used, even if ``ConnConfig.sslRootCert`` is set later. These two are
+  ## paths each connection reads (see ``ConnConfig.sslCrlFile``): one that
+  ## cannot be read fails ``connect``,
+  ## where libpq skips the check, and on chronos either is a ``PgConfigError``
+  ## where a CA is checked. An empty ``sslrootcert``,
   ## ``sslcert`` or ``sslkey`` means the default file, as in libpq.
   ## ``sslrootcert=system``, wherever it is set, trusts the system's root
   ## certificates (``ConnConfig.sslRootCertSystem``) and reads neither
@@ -1983,8 +2017,8 @@ proc parseDsn*(dsn: string, environment = true): ConnConfig =
   ##
   ## A libpq keyword this client does not implement (``gssencmode=disable``,
   ## ``krbsrvname``, ...) is ignored wherever it is set, unless it asks for a
-  ## check or a limit this client would not apply (``sslcrl``,
-  ## ``requirepeer``, ...), which is a ``PgConfigError``. So is a value libpq
+  ## check or a limit this client would not apply
+  ## (``requirepeer``, ...), which is a ``PgConfigError``. So is a value libpq
   ## refuses too (an empty ``sslcertmode=`` in the string or the service
   ## file, ...). ``ssl_min_protocol_version`` and ``ssl_max_protocol_version``
   ## take libpq's names in any case; a minimum below ``TLSv1.2`` reads as

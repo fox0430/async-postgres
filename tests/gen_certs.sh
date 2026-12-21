@@ -6,7 +6,7 @@
 # enabling both sslVerifyCa (IP) and sslVerifyFull (hostname) testing.
 # Existing files are reused unless REGENERATE=1.
 
-set -euo pipefail
+set -Eeuo pipefail # -E: subshells keep the ERR trap
 
 # openssl's stderr is discarded below, so name the command that failed.
 trap 'echo "error: gen_certs.sh line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
@@ -39,6 +39,14 @@ DERIVED=(
   ec.key
   wildcard_ca.crt
   wildcard.crt
+  crl_ca.crt
+  crl_server.crt
+  crl_good.pem
+  crl_revoked.pem
+  crl_expired.pem
+  crl_chain.crt
+  crl_inter.pem
+  crl_inter_revoked.pem
 )
 
 # DERIVED fixtures built from CORE files, stale once the core is rebuilt.
@@ -48,6 +56,14 @@ CORE_DEPENDENT=(
   wrong_ca.rsa.key
   wildcard_ca.crt
   wildcard.crt
+  crl_ca.crt
+  crl_server.crt
+  crl_good.pem
+  crl_revoked.pem
+  crl_expired.pem
+  crl_chain.crt
+  crl_inter.pem
+  crl_inter_revoked.pem
 )
 
 all_present() {
@@ -191,10 +207,86 @@ if [[ ! -f "${CERT_DIR}/wildcard.crt" || ! -f "${CERT_DIR}/wildcard_ca.crt" ]]; 
     2>/dev/null
 fi
 
+# --- CRLs over a certificate on server.key, by a CA of its own (as above) ---
+if ! all_present crl_ca.crt crl_server.crt crl_good.pem crl_revoked.pem crl_expired.pem \
+  crl_chain.crt crl_inter.pem crl_inter_revoked.pem; then
+  # `openssl ca` keeps its database in files the config names: relative paths,
+  # so a native Windows openssl can open them.
+  crl_work="${CERT_DIR}/crl_work"
+  rm -rf "${crl_work}"
+  mkdir "${crl_work}"
+  (
+    cd "${crl_work}"
+    openssl req -new -x509 -nodes \
+      -days 3650 \
+      -keyout ca.key \
+      -out ../crl_ca.crt \
+      -subj "/CN=CRL Test CA" \
+      2>/dev/null
+    openssl req -new -key ../server.key \
+      -out server.csr \
+      -subj "/CN=localhost" \
+      2>/dev/null
+    printf "subjectAltName=DNS:localhost,IP:127.0.0.1\n" >server.ext
+    openssl x509 -req \
+      -in server.csr \
+      -CA ../crl_ca.crt \
+      -CAkey ca.key \
+      -CAcreateserial \
+      -days 3650 \
+      -out ../crl_server.crt \
+      -extfile server.ext \
+      2>/dev/null
+    printf "[ca]\ndefault_ca=db\n[db]\ndatabase=index.txt\ndefault_md=sha256\n" >ca.cnf
+    : >index.txt
+    ca=(openssl ca -config ca.cnf -keyfile ca.key -cert ../crl_ca.crt)
+    "${ca[@]}" -gencrl -crldays 3650 -out ../crl_good.pem 2>/dev/null
+    "${ca[@]}" -gencrl -crlsec 1 -out ../crl_expired.pem 2>/dev/null
+    "${ca[@]}" -revoke ../crl_server.crt 2>/dev/null
+    "${ca[@]}" -gencrl -crldays 3650 -out ../crl_revoked.pem 2>/dev/null
+
+    # The same server name under an intermediate CA of that root.
+    openssl req -new -nodes \
+      -keyout inter.key \
+      -out inter.csr \
+      -subj "/CN=CRL Test Intermediate CA" \
+      2>/dev/null
+    printf "basicConstraints=critical,CA:TRUE\n" >inter.ext
+    openssl x509 -req \
+      -in inter.csr \
+      -CA ../crl_ca.crt \
+      -CAkey ca.key \
+      -CAcreateserial \
+      -days 3650 \
+      -out inter.crt \
+      -extfile inter.ext \
+      2>/dev/null
+    openssl x509 -req \
+      -in server.csr \
+      -CA inter.crt \
+      -CAkey inter.key \
+      -CAcreateserial \
+      -days 3650 \
+      -out leaf.crt \
+      -extfile server.ext \
+      2>/dev/null
+    cat leaf.crt inter.crt >../crl_chain.crt
+    printf "[ca]\ndefault_ca=db\n[db]\ndatabase=inter.txt\ndefault_md=sha256\n" >inter.cnf
+    : >inter.txt
+    openssl ca -config inter.cnf -keyfile inter.key -cert inter.crt \
+      -gencrl -crldays 3650 -out ../crl_inter.pem 2>/dev/null
+    "${ca[@]}" -revoke inter.crt 2>/dev/null
+    "${ca[@]}" -gencrl -crldays 3650 -out ../crl_inter_revoked.pem 2>/dev/null
+  )
+  rm -rf "${crl_work}"
+  sleep 2 # let crl_expired.pem expire
+fi
+
 # Clean up intermediates
 rm -f "${CERT_DIR}/server.csr" "${CERT_DIR}/server.ext" "${CERT_DIR}/ca.srl" \
   "${CERT_DIR}/wildcard.csr" "${CERT_DIR}/wildcard.ext" \
-  "${CERT_DIR}/wildcard_ca.key" "${CERT_DIR}/wildcard_ca.srl"
+  "${CERT_DIR}/wildcard_ca.key" "${CERT_DIR}/wildcard_ca.srl" \
+  "${CERT_DIR}/crl_ca.srl"
 
 echo "Certificates generated in ${CERT_DIR}:"
 ls -la "${CERT_DIR}"
