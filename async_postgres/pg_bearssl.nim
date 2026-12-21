@@ -8,7 +8,8 @@ when hasChronos:
   import std/[base64, strutils]
   import chronos/streams/tlsstream
   import bearssl/[x509, rsa, ec, ssl]
-  import pg_types, pg_der
+  from pkg/nimcrypto/utils as ncutils import nil
+  import pg_types, pg_der, pg_pkcs8
 
   type
     X509CertCaptureContext* = object
@@ -168,9 +169,10 @@ when hasChronos:
   const TrustedCertLabel = "TRUSTED CERTIFICATE"
     ## OpenSSL `-trustout`: DER plus X509_CERT_AUX, which BearSSL cannot honour.
 
-  const EncryptedKeyMsg* =
-    "client private key is passphrase-protected; only unencrypted keys are supported"
-    ## asyncdispatch's no-passwd-callback guard in `ssl.nim` uses the same text.
+  const LegacyEncryptedKeyMsg* =
+    "client private key uses the legacy PEM encryption (Proc-Type: 4,ENCRYPTED), " &
+    "which the chronos backend cannot read; convert it with " &
+    "`openssl pkcs8 -topk8 -v2 aes-256-cbc`"
 
   type PemBlock = object
     label: string
@@ -434,18 +436,21 @@ when hasChronos:
       " block; only P-256, P-384 and P-521 are supported"
 
   proc loadPrivateKey*(
-      pem: string
+      pem: string, passphrase = ""
   ): TLSPrivateKey {.raises: [TLSStreamProtocolError].} =
     ## `TLSPrivateKey.init` that also accepts every `KeyPemLabels` banner via
     ## chronos's DER overload. Loads the first non-empty such block that looks
     ## readable: RSA, or EC on a named curve BearSSL has, as PKCS#8, PKCS#1 or
     ## SEC1. Blocks skipped by those checks are remembered, and the first one is
     ## named when nothing loads — its algorithm, its curve, its banner, or its
-    ## broken encoding. The scan ends at an encrypted key block of a supported
-    ## banner (or `ENCRYPTED PRIVATE KEY`), which raises
-    ## `EncryptedKeyMsg` since removing its passphrase may be all that is
-    ## needed; at a broken key block; and at a block BearSSL rejects. The
-    ## latter two still name the first unreadable block if there is one.
+    ## broken encoding. An `ENCRYPTED PRIVATE KEY` block is decrypted with
+    ## `passphrase` and then judged like a PKCS#8 one. The scan ends at an
+    ## encrypted block of a supported banner that cannot be decrypted, which
+    ## raises why (`LegacyEncryptedKeyMsg` for the legacy PEM encryption, else
+    ## `EncryptedKeyMsg` without a passphrase) since fixing that may be all that
+    ## is needed; at a broken key block; and at a block BearSSL
+    ## rejects. The latter two still name the first unreadable block if there is
+    ## one.
     var unreadable = ""
     template raiseFirst(msg: string) =
       raise newException(
@@ -460,16 +465,27 @@ when hasChronos:
       if b.label == "ENCRYPTED PRIVATE KEY" or (b.encrypted and b.label in KeyPemLabels):
         if b.malformed:
           raiseFirst("Invalid PEM encoding in " & shownLabel(b.label) & " block")
-        raise newException(TLSStreamProtocolError, EncryptedKeyMsg)
-      if b.label in KeyPemLabels:
-        let data =
+        if b.encrypted: # No passphrase helps.
+          raise newException(TLSStreamProtocolError, LegacyEncryptedKeyMsg)
+        if passphrase.len == 0:
+          raise newException(TLSStreamProtocolError, EncryptedKeyMsg)
+      let isEncrypted = b.label == "ENCRYPTED PRIVATE KEY"
+      if isEncrypted or b.label in KeyPemLabels:
+        var data =
           try:
             decode(b)
           except TLSStreamProtocolError as e:
             raiseFirst(e.msg)
+        defer:
+          ncutils.burnMem(data) # `TLSPrivateKey.init` copies the key.
         if data.len == 0:
           continue
-        let reason = unsupportedKey(b.label, data)
+        if isEncrypted:
+          try:
+            data = decryptPkcs8(data, passphrase)
+          except ValueError as e:
+            raise newException(TLSStreamProtocolError, e.msg)
+        let reason = unsupportedKey(if isEncrypted: "PRIVATE KEY" else: b.label, data)
         if reason.len == 0:
           try:
             return TLSPrivateKey.init(data)

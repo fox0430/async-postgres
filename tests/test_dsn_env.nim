@@ -1236,6 +1236,17 @@ suite "parseDsn: libpq's default TLS files":
       check parseError("host=/run/pg,h sslmode=require", env) ==
         defaultOrigin(tls / "root.crl") & "sslcrl is not supported by this client"
 
+  test "a service file's sslpassword goes with the default key":
+    withTlsHome:
+      writeFile(tls / "postgresql.crt", "cert")
+      writeKey(tls / "postgresql.key")
+      let file = dir / "service.conf"
+      writeFile(file, "[a]\nhost=h\nsslpassword=secret\n")
+      let cfg =
+        parseDsnWith("service=a", fakeEnv([userDirVar(dir), ("PGSERVICEFILE", file)]))
+      check cfg.sslKey == "key"
+      check cfg.sslPassword == "secret"
+
   test "an empty TLS file value means the default file":
     withTlsHome:
       writeFile(tls / "root.crt", "ca")

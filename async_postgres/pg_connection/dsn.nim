@@ -633,6 +633,8 @@ proc applyParam(result: var ConnConfig, key, val: string) =
       result.sslCert = readPemFileParam(val, "sslcert")
     else:
       result.sslKey = readPemFileParam(val, "sslkey", checkKeyPerms = true)
+  of "sslpassword":
+    result.sslPassword = val
   of "sslsni":
     # libpq only checks for a leading '1'; garbage is still refused here.
     discard parseDsnInt(val, "sslsni", cInt = false)
@@ -1129,7 +1131,9 @@ proc rejectRawNul(config: ConnConfig) =
   ## ``%00``), and the C boundary would silently cut the value.
   ##
   ## ``password`` is exempt: it is not a startup item, SCRAM only hashes it, and
-  ## the cleartext/MD5 messages are checked when they are built.
+  ## the cleartext/MD5 messages are checked when they are built. ``sslpassword``
+  ## would not be cut either, but libpq's is a C string, so no key libpq can use
+  ## needs a NUL in it.
   rejectRawNulField("user", config.user)
   rejectRawNulField("database", config.database)
   rejectRawNulField("application_name", config.applicationName)
@@ -1149,6 +1153,7 @@ proc rejectRawNul(config: ConnConfig) =
   rejectRawNulField("sslrootcert", config.sslRootCert)
   rejectRawNulField("sslcert", config.sslCert)
   rejectRawNulField("sslkey", config.sslKey)
+  rejectRawNulField("sslpassword", config.sslPassword)
   rejectRawNulField("passfile", config.passFile)
 
 proc validateConnSettings*(config: var ConnConfig) =
@@ -1303,6 +1308,7 @@ proc initConnConfig*(
     maxProtocolVersion = pv30,
     sslMinProtocolVersion = none(SslProtocolVersion),
     sslMaxProtocolVersion = none(SslProtocolVersion),
+    sslPassword = "",
 ): ConnConfig =
   ## Create a connection configuration with sensible defaults.
   ## For DSN-based configuration, use `parseDsn` instead. Unlike `parseDsn`,
@@ -1331,6 +1337,7 @@ proc initConnConfig*(
     sslRootCertSystem: sslRootCertSystem,
     sslCert: sslCert,
     sslKey: sslKey,
+    sslPassword: sslPassword,
     sslSni: sslSni,
     channelBinding: channelBinding,
     applicationName: applicationName,
@@ -1443,9 +1450,9 @@ proc libpqOnly(key, val: string): LibpqOnly =
     of "disable", "prefer": loIgnore
     of "require": loReject
     else: loInvalid
-  of "krbsrvname", "gsslib", "gssdelegation", "sslcompression", "sslpassword",
-      "sslkeylogfile", "oauth_issuer", "oauth_client_id", "oauth_client_secret",
-      "oauth_scope", "oauth_ca_file", "scram_client_key", "scram_server_key":
+  of "krbsrvname", "gsslib", "gssdelegation", "sslcompression", "sslkeylogfile",
+      "oauth_issuer", "oauth_client_id", "oauth_client_secret", "oauth_scope",
+      "oauth_ca_file", "scram_client_key", "scram_server_key":
     loIgnore
   else:
     loNone
@@ -1970,6 +1977,9 @@ proc parseDsn*(dsn: string, environment = true): ConnConfig =
   ## ``PgConfigError``. ``./system`` names a file. ``client_encoding`` is
   ## ignored there and ``PGDATESTYLE`` keeps only its field order (``DMY``,
   ## ...): the session is UTF8 and ISO regardless.
+  ##
+  ## ``sslpassword`` decrypts the client key, wherever that was read from; as
+  ## in libpq it has no variable.
   ##
   ## A libpq keyword this client does not implement (``gssencmode=disable``,
   ## ``krbsrvname``, ...) is ignored wherever it is set, unless it asks for a

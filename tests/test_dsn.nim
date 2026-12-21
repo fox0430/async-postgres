@@ -1040,6 +1040,13 @@ suite "parseDsn":
     check cfg.sslCert == dummyPem
     check cfg.sslKey == dummyPem
 
+  test "sslpassword is kept, not sent to the server":
+    for dsn in ["host=h sslpassword='a b%'", "postgresql://h/db?sslpassword=a%20b%25"]:
+      let cfg = parseDsn(dsn)
+      check cfg.sslPassword == "a b%"
+      check cfg.extraParams.len == 0
+    check initConnConfig(sslPassword = "x").sslPassword == "x"
+
   test "error: empty sslcert PEM file rejected":
     let certPath = writePemFile("")
     let keyPath = writeKeyFile(dummyPem)

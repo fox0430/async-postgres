@@ -9,6 +9,7 @@ import ../async_postgres
 
 const
   Password = "S3CRET-PW"
+  SslPassword = "S3CRET-PASSPHRASE"
   SslKey = "-----BEGIN PRIVATE KEY-----\nS3CRET-KEY\n-----END PRIVATE KEY-----"
 
 type
@@ -27,6 +28,7 @@ proc testConfig(): ConnConfig =
     database: "app",
     password: Password,
     sslKey: SslKey,
+    sslPassword: SslPassword,
     sslMode: sslDisable,
   )
 
@@ -35,8 +37,10 @@ suite "ConnConfig rendering":
     let rendered = $testConfig()
     check "password: \"***\"" in rendered
     check "sslKey: \"***\"" in rendered
+    check "sslPassword: \"***\"" in rendered
     check Password notin rendered
     check "S3CRET-KEY" notin rendered
+    check SslPassword notin rendered
     check "alice" in rendered
     check "127.0.0.1" in rendered
 
@@ -46,6 +50,7 @@ suite "ConnConfig rendering":
     check "sslKey: \"***\"" in rendered
     check Password notin rendered
     check "S3CRET-KEY" notin rendered
+    check SslPassword notin rendered
 
   test "a containing object's $ redacts the config":
     let rendered = $Holder(config: testConfig(), label: "x")
@@ -53,6 +58,7 @@ suite "ConnConfig rendering":
     check "sslKey: \"***\"" in rendered
     check Password notin rendered
     check "S3CRET-KEY" notin rendered
+    check SslPassword notin rendered
 
   # Outside ARC/ORC, repr walks nested values through RTTI, bypassing the
   # overload.
@@ -63,6 +69,7 @@ suite "ConnConfig rendering":
       check "sslKey: \"***\"" in rendered
       check Password notin rendered
       check "S3CRET-KEY" notin rendered
+      check SslPassword notin rendered
 
     test "a containing object's repr redacts a ref config":
       let r = new ConnConfig
@@ -71,6 +78,7 @@ suite "ConnConfig rendering":
       check "password: \"***\"" in rendered
       check Password notin rendered
       check "S3CRET-KEY" notin rendered
+      check SslPassword notin rendered
 
   test "repr of a ref or ptr config redacts it":
     var cfg = testConfig()
@@ -81,6 +89,7 @@ suite "ConnConfig rendering":
       check "sslKey: \"***\"" in rendered
       check Password notin rendered
       check "S3CRET-KEY" notin rendered
+      check SslPassword notin rendered
     check repr(r).startsWith("ref ConnConfig(")
     check repr((ref ConnConfig)(nil)) == "nil"
 
@@ -108,6 +117,7 @@ suite "ConnConfig rendering":
     let rendered = $ConnConfig(host: "h")
     check "password: \"\"" in rendered
     check "sslKey: \"\"" in rendered
+    check "sslPassword: \"\"" in rendered
     check "password: \"\"" in repr(ConnConfig(host: "h"))
 
 suite "ConnCredentials rendering":

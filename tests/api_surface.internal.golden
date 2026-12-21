@@ -13,7 +13,7 @@ async_postgres/pg_auth.nim	scramClientFirstMessage
 async_postgres/pg_auth.nim	scramEscapeUsername
 async_postgres/pg_auth.nim	scramVerifyServerFinal
 async_postgres/pg_auth.nim	wipeServerSignature
-async_postgres/pg_bearssl.nim	EncryptedKeyMsg
+async_postgres/pg_bearssl.nim	LegacyEncryptedKeyMsg
 async_postgres/pg_bearssl.nim	TrustAnchorResult
 async_postgres/pg_bearssl.nim	TrustAnchorResult.backing
 async_postgres/pg_bearssl.nim	TrustAnchorResult.store
@@ -463,6 +463,9 @@ async_postgres/pg_errors.nim	newStartupError
 async_postgres/pg_errors.nim	setPerHost
 async_postgres/pg_gensym.nim	macroSym
 async_postgres/pg_gensym.nim	macroSymLocals
+async_postgres/pg_pkcs8.nim	EncryptedKeyMsg
+async_postgres/pg_pkcs8.nim	WrongPassphraseMsg
+async_postgres/pg_pkcs8.nim	decryptPkcs8
 async_postgres/pg_pool.nim	buildReleaseAndReraise
 async_postgres/pg_pool.nim	releaseReclaimed
 async_postgres/pg_protocol.nim	MaxCancelKeyLen
