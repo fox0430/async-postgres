@@ -4,6 +4,7 @@ import cert_fixtures
 import mock_pg_server
 import ../async_postgres/[async_backend, pg_bytes, pg_protocol]
 from ../async_postgres/pg_auth import computeTlsServerEndpoint
+from ../async_postgres/pg_pkcs8 import EncryptedKeyMsg, WrongPassphraseMsg
 
 import ../async_postgres/pg_connection/types
 import ../async_postgres/pg_connection {.all.}
@@ -2798,9 +2799,9 @@ when hasChronos:
     const pkcs8EncryptedKey =
       "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n"
 
-    proc loadKeyError(pem: string): string =
+    proc loadKeyError(pem: string, passphrase = ""): string =
       try:
-        discard loadPrivateKey(pem)
+        discard loadPrivateKey(pem, passphrase)
       except TLSStreamProtocolError as e:
         return e.msg
 
@@ -2847,17 +2848,25 @@ when hasChronos:
 
     test "loadPrivateKey reports passphrase-protected keys":
       let plain = readCert("wrong_ca.rsa.key")
-      check EncryptedKeyMsg == loadKeyError(readCert("encrypted.key"))
+      check EncryptedKeyMsg == loadKeyError(readCert("server.enc.key"))
       check EncryptedKeyMsg == loadKeyError(pkcs8EncryptedKey)
-      check EncryptedKeyMsg == loadKeyError(legacyEncryptedKey)
+      # Asking for a passphrase would not help with the legacy encryption.
+      check LegacyEncryptedKeyMsg == loadKeyError(legacyEncryptedKey)
       # An encrypted block before any usable key aborts the load.
-      check EncryptedKeyMsg == loadKeyError(legacyEncryptedKey & plain)
+      check LegacyEncryptedKeyMsg == loadKeyError(legacyEncryptedKey & plain)
       check EncryptedKeyMsg == loadKeyError(pkcs8EncryptedKey & plain)
       # Blank lines around the RFC 1421 headers are not body text.
-      check EncryptedKeyMsg ==
+      check LegacyEncryptedKeyMsg ==
         loadKeyError(
           legacyEncryptedKey.replace("-----\nProc-Type", "-----\n\nProc-Type")
         )
+
+    test "loadPrivateKey decrypts PKCS#8 keys with a passphrase":
+      let encrypted = readCert("server.enc.key")
+      check loadPrivateKey(encrypted, "test") != nil
+      check loadPrivateKey(ed25519 & encrypted, "test") != nil
+      check WrongPassphraseMsg == loadKeyError(encrypted, "wrong")
+      check LegacyEncryptedKeyMsg == loadKeyError(legacyEncryptedKey, "test")
 
     test "loadPrivateKey loads a plain key before encrypted blocks":
       let plain = readCert("wrong_ca.rsa.key")
@@ -2902,9 +2911,9 @@ when hasChronos:
       let truncated = readCert("wrong_ca.rsa.key")
       check unsupportedEd25519 ==
         loadKeyError(ed25519 & truncated[0 ..< truncated.find("-----END")])
-      # An encrypted key may only need its passphrase removed: that is the
+      # An encrypted key may only need its encryption changed: that is the
       # advice, not converting it to RSA or EC.
-      check EncryptedKeyMsg == loadKeyError(ed25519 & legacyEncryptedKey)
+      check LegacyEncryptedKeyMsg == loadKeyError(ed25519 & legacyEncryptedKey)
       # A readable key after it still wins.
       check loadPrivateKey(ed25519 & readCert("wrong_ca.rsa.key")) != nil
 
@@ -3034,7 +3043,7 @@ when hasChronos:
           discard parseTrustAnchors(pem)
 
     test "folded RFC 1421 headers are not body text":
-      check EncryptedKeyMsg ==
+      check LegacyEncryptedKeyMsg ==
         loadKeyError(
           legacyEncryptedKey.replace("DEK-Info", "Comment: a\n  b\nDEK-Info")
         )
@@ -3663,6 +3672,81 @@ proc connectHangUpOverTls(): ref CatchableError =
 
     waitFor testBody()
   res
+
+proc connectWithClientKey(keyFile, passphrase: string): ref CatchableError =
+  ## Load `server.crt` and `keyFile` as the client certificate, then finish the
+  ## handshake and startup.
+  let cert = readCert("server.crt")
+  let key = readCert(keyFile)
+  var res: ref CatchableError
+
+  proc body(ms: MockServer, serverFut: Future[void]) {.async.} =
+    let config = ConnConfig(
+      host: "127.0.0.1",
+      port: ms.port,
+      user: "test",
+      database: "test",
+      sslMode: sslRequire,
+      sslCert: cert,
+      sslKey: key,
+      sslPassword: passphrase,
+      connectTimeout: seconds(5),
+    )
+    try:
+      let conn = await connect(config)
+      await conn.close()
+    except CatchableError as e:
+      res = e
+    finally:
+      await serverFut.wait(seconds(5))
+      await closeServer(ms)
+
+  when hasChronos:
+    proc testBody(key: TLSPrivateKey, cert: TLSCertificate) {.async.} =
+      let ms = startMockServer()
+      await body(ms, serveTlsStartup(ms, key, cert))
+
+    waitFor testBody(loadPrivateKey(readCert("server.key")), loadCertificate(cert))
+  else:
+    proc testBody() {.async.} =
+      let ms = startMockServer()
+      await body(ms, serveTlsStartup(ms))
+
+    waitFor testBody()
+  res
+
+suite "passphrase-protected client key":
+  test "sslPassword decrypts it":
+    let err = connectWithClientKey("server.enc.key", "test")
+    if err != nil:
+      checkpoint err.msg
+    check err == nil
+
+  test "sslPassword is unused for a plain key":
+    check connectWithClientKey("server.key", "unused") == nil
+
+  test "a missing or wrong passphrase is a config fault":
+    let missing = connectWithClientKey("server.enc.key", "")
+    check missing of PgConfigError
+    check EncryptedKeyMsg in missing.msg
+    let wrong = connectWithClientKey("server.enc.key", "S3CRET")
+    check wrong of PgConfigError
+    check WrongPassphraseMsg in wrong.msg
+    check "S3CRET" notin wrong.msg
+    when hasAsyncDispatch:
+      # OpenSSL's outermost error, the same for every cause.
+      check "PEM lib" notin wrong.msg
+
+  when hasAsyncDispatch:
+    test "a passphrase longer than OpenSSL's buffer is refused, not cut":
+      let err = connectWithClientKey("server.enc.key", "x".repeat(2000))
+      check err of PgConfigError
+      check "sslPassword is too long" in err.msg
+
+    test "a decrypted key that is not the certificate's is not blamed on the passphrase":
+      let err = connectWithClientKey("encrypted.key", "test")
+      check err of PgConfigError
+      check WrongPassphraseMsg notin err.msg
 
 suite "protocol version hint over TLS":
   test "a hang-up on the StartupMessage carries the hint":

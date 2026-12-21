@@ -33,6 +33,7 @@ CORE=(
 # Filled in individually without touching the core.
 DERIVED=(
   encrypted.key
+  server.enc.key
   ca.trusted.crt
   wrong_ca.rsa.key
   ec.key
@@ -42,6 +43,7 @@ DERIVED=(
 
 # DERIVED fixtures built from CORE files, stale once the core is rebuilt.
 CORE_DEPENDENT=(
+  server.enc.key
   ca.trusted.crt
   wrong_ca.rsa.key
   wildcard_ca.crt
@@ -118,13 +120,21 @@ if [[ "${REGENERATE:-}" == "1" ]] || ! all_present "${CORE[@]}"; then
 fi
 
 # --- Passphrase-protected client key (password: test) ---
-# Fixture for the "passphrase-protected key is rejected" TLS test. The
-# password is a fixed test value; the key is never validated against a CA.
+# The password is a fixed test value; the key is never validated against a CA.
 if [[ ! -f "${CERT_DIR}/encrypted.key" ]]; then
   openssl genrsa -aes256 -passout pass:test \
     -out "${CERT_DIR}/encrypted.key" 2048 \
     2>/dev/null
   chmod 600 "${CERT_DIR}/encrypted.key"
+fi
+
+# The key of server.crt under the same password: a pair that loads. The cipher
+# is spelled out since LibreSSL defaults to PBES1, which chronos cannot read.
+if [[ ! -f "${CERT_DIR}/server.enc.key" ]]; then
+  openssl pkcs8 -topk8 -v2 aes-256-cbc -passout pass:test \
+    -in "${CERT_DIR}/server.key" -out "${CERT_DIR}/server.enc.key" \
+    2>/dev/null
+  chmod 600 "${CERT_DIR}/server.enc.key"
 fi
 
 # --- Legacy PEM banners (TRUSTED CERTIFICATE, PKCS#1, SEC1) ---

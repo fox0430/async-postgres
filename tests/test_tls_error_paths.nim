@@ -298,13 +298,13 @@ suite "TLS error paths: client cert/key/CA loading":
     elif hasChronos:
       check "Could not find private key" in msg
 
-  test "passphrase-protected client key is rejected":
+  test "passphrase-protected client key without sslPassword is rejected":
     proc runTest(): Future[ProbeResult] {.async.} =
       let ms = startMockServer()
       startSslProbe(ms, closeAfterReply = false)
       var cfg = testConfig(ms.port, sslRequire)
       cfg.sslCert = readCert("server.crt")
-      cfg.sslKey = readCert("encrypted.key")
+      cfg.sslKey = readCert("server.enc.key")
       var raised = false
       var msg = ""
       try:
@@ -318,14 +318,7 @@ suite "TLS error paths: client cert/key/CA loading":
 
     let (raised, msg) = waitFor runTest()
     check raised
-    when hasAsyncDispatch:
-      # Rejection surfaces either as the repo's passphrase-protected message
-      # or as an OpenSSL PEM-lib load failure (when the passwd callback path
-      # is taken) — both carry "client private key", which the load-error
-      # wrapper prefix does not.
-      check "client private key" in msg
-    elif hasChronos:
-      check "passphrase-protected" in msg
+    check "passphrase-protected; set sslPassword" in msg
 
   when hasAsyncDispatch:
     test "mismatched client cert/key pair is rejected (key values mismatch)":

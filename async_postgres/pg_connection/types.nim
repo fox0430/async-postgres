@@ -293,13 +293,22 @@ type
       ## or stronger, otherwise TLS would not be negotiated and the credential
       ## would be silently unused — config validation rejects that.
     sslKey*: string
-      ## PEM-encoded client private key for mutual TLS. The key must be
-      ## **unencrypted** on both backends (no passphrase callback is wired up).
-      ## PKCS#8, PKCS#1 (``RSA PRIVATE KEY``) and SEC1 (``EC PRIVATE KEY``) PEM
-      ## are accepted. Must be paired with ``sslCert``. From a DSN's ``sslkey=``
-      ## on POSIX, the file must have no group or world permission bits,
-      ## stricter than libpq's ``0640`` for root-owned keys. ``$`` / ``repr``
-      ## redact this field.
+      ## PEM-encoded client private key for mutual TLS; ``sslPassword`` decrypts
+      ## a passphrase-protected one. PKCS#8, PKCS#1 (``RSA PRIVATE KEY``) and
+      ## SEC1 (``EC PRIVATE KEY``) PEM are accepted. Must be paired with
+      ## ``sslCert``. From a DSN's ``sslkey=`` on POSIX, the file must have no
+      ## group or world permission bits, stricter than libpq's ``0640`` for
+      ## root-owned keys. ``$`` / ``repr`` redact this field.
+    sslPassword*: string
+      ## Passphrase of an encrypted ``sslKey`` (libpq's ``sslpassword``); unused
+      ## when the key is not encrypted. An encrypted key without it, or with a
+      ## wrong one, fails ``connect`` with ``PgConfigError``. chronos decrypts
+      ## PKCS#8 (``ENCRYPTED PRIVATE KEY``) with PBES2, PBKDF2 (HMAC-SHA1,
+      ## SHA224, SHA256, SHA384 or SHA512) and AES-CBC, what OpenSSL 3 writes by
+      ## default; convert another key with ``openssl pkcs8 -topk8 -v2
+      ## aes-256-cbc``. Each TLS connection derives the key again on the event
+      ## loop, so a high iteration count blocks it for that long. ``$`` /
+      ## ``repr`` redact this field.
     sslSni*: bool
       ## Send TLS SNI (default true; suppressed for IP/empty host). chronos
       ## ignores it: it sends SNI only under `sslVerifyFull`, where BearSSL
@@ -939,7 +948,8 @@ proc redactedRepr[T: ConnConfig | ConnCredentials](
   ## `$` (a callback) becomes `...`; `repr` keeps `repr`. An empty credential
   ## stays `""`: whether one is set is what a debugging reader needs.
   # Fails to compile if a masked field is renamed, instead of leaking it.
-  discard (x.password, (when T is ConnConfig: x.sslKey else: ""))
+  discard (x.password, (when T is ConnConfig: (x.sslKey, x.sslPassword)
+    else: ""))
   result =
     if withTypeName:
       typeName & "("
@@ -952,7 +962,7 @@ proc redactedRepr[T: ConnConfig | ConnCredentials](
     first = false
     result.add(name)
     result.add(": ")
-    when name == "password" or name == "sslKey":
+    when name in ["password", "sslKey", "sslPassword"]:
       result.add(if value.len == 0: "\"\"" else: "\"***\"")
     elif withTypeName:
       result.add(repr(value))
@@ -964,16 +974,17 @@ proc redactedRepr[T: ConnConfig | ConnCredentials](
   result.add(")")
 
 proc `$`*(config: ConnConfig): string =
-  ## A loggable rendering: a non-empty `password` or `sslKey` is replaced with
-  ## `"***"`, the other fields render as in the default object `$`. Formats
-  ## that read the fields directly (std/json, chronicles) are not redacted.
+  ## A loggable rendering: a non-empty `password`, `sslKey` or `sslPassword`
+  ## is replaced with `"***"`, the other fields render as in the default object
+  ## `$`. Formats that read the fields directly (std/json, chronicles) are not
+  ## redacted.
   redactedRepr(config, "ConnConfig", false)
 
 proc repr*(config: ConnConfig): string =
   ## Same redaction as `$` for `ConnConfig`: Nim's default `repr` bypasses `$`
-  ## and would print `password` and `sslKey`. Outside ARC/ORC the `repr` of a
+  ## and would print those fields. Outside ARC/ORC the `repr` of a
   ## value containing a `ConnConfig` walks it through RTTI without calling this
-  ## overload and prints both fields; log such values with `$`.
+  ## overload and prints them; log such values with `$`.
   redactedRepr(config, "ConnConfig", true)
 
 proc repr*(config: ref ConnConfig | ptr ConnConfig): string =

@@ -68,6 +68,7 @@ when hasChronos:
 elif hasAsyncDispatch:
   when defined(ssl):
     import std/[asyncnet, dynlib, openssl, tempfiles, os]
+    from ../pg_pkcs8 import EncryptedKeyMsg, WrongPassphraseMsg
 
 when hasTls:
   const PgAlpnProtocol = "postgresql"
@@ -182,6 +183,8 @@ when hasAsyncDispatch and defined(ssl):
     .}
     SslCtxSetDefaultPasswdCbFn =
       proc(ctx: SslCtx, cb: pem_password_cb) {.cdecl, gcsafe, raises: [].}
+    SslCtxSetDefaultPasswdCbUserdataFn =
+      proc(ctx: SslCtx, userdata: pointer) {.cdecl, gcsafe, raises: [].}
     SslCtxSetDefaultVerifyPathsFn =
       proc(ctx: SslCtx): cint {.cdecl, gcsafe, raises: [].}
     SslGetPeerCertificateFn = proc(ssl: SslPtr): PX509 {.cdecl, gcsafe, raises: [].}
@@ -223,6 +226,9 @@ when hasAsyncDispatch and defined(ssl):
     sslCtxSetDefaultPasswdCb = cast[SslCtxSetDefaultPasswdCbFn](resolveSym(
       sslDynlib, "SSL_CTX_set_default_passwd_cb"
     ))
+    sslCtxSetDefaultPasswdCbUserdata = cast[SslCtxSetDefaultPasswdCbUserdataFn](resolveSym(
+      sslDynlib, "SSL_CTX_set_default_passwd_cb_userdata"
+    ))
     sslCtxSetDefaultVerifyPaths = cast[SslCtxSetDefaultVerifyPathsFn](resolveSym(
       sslDynlib, "SSL_CTX_set_default_verify_paths"
     ))
@@ -233,13 +239,26 @@ when hasAsyncDispatch and defined(ssl):
     ))
     x509Free = cast[X509FreeFn](resolveSym(utilDynlib, "X509_free"))
 
-  proc failPemPassphrase(
+  type PemPassphrase = object ## Userdata of `givePemPassphrase`.
+    text: cstring ## Borrowed from the config, not copied.
+    len: int
+    asked: bool ## The key is encrypted.
+    tooLong: bool ## `text` does not fit OpenSSL's buffer.
+
+  proc givePemPassphrase(
       buf: cstring, size, rwflag: cint, userdata: pointer
-  ): cint {.cdecl.} =
-    ## Passphrase callback that always fails. OpenSSL's default callback prompts
-    ## on the controlling TTY, which would block the async event loop when an
-    ## encrypted client key is loaded; failing turns that into a load error.
-    -1
+  ): cint {.cdecl, raises: [].} =
+    ## Passphrase callback; fails without a passphrase. OpenSSL's default one
+    ## prompts on the controlling TTY, which would block the async event loop.
+    let pass = cast[ptr PemPassphrase](userdata)
+    if pass == nil:
+      return -1
+    pass.asked = true
+    pass.tooLong = pass.len > int(size)
+    if pass.len == 0 or pass.tooLong:
+      return -1
+    copyMem(buf, pass.text, pass.len)
+    cint(pass.len)
 
   proc sslErrorText(code: culong): string =
     ## Text for an OpenSSL error-queue code, "" for 0.
@@ -252,6 +271,48 @@ when hasAsyncDispatch and defined(ssl):
 
   proc formatSslError(prefix: string): string =
     prefix & lastSslErrorText()
+
+  proc loadClientKey(ctx: SslCtx, path, pem, passphrase: string) {.raises: [IOError].} =
+    ## Load the client key at `path`, whose content is `pem`.
+    var pass = PemPassphrase(text: passphrase.cstring, len: passphrase.len)
+    let hasCallback =
+      sslCtxSetDefaultPasswdCb != nil and sslCtxSetDefaultPasswdCbUserdata != nil
+    if hasCallback:
+      sslCtxSetDefaultPasswdCb(ctx, givePemPassphrase)
+      sslCtxSetDefaultPasswdCbUserdata(ctx, addr pass)
+    elif "ENCRYPTED" in pem:
+      # PKCS#8 "BEGIN ENCRYPTED PRIVATE KEY" / PKCS#1 "Proc-Type: 4,ENCRYPTED":
+      # OpenSSL would prompt on the TTY (see givePemPassphrase).
+      raise newException(
+        IOError,
+        if passphrase.len == 0:
+          EncryptedKeyMsg
+        else:
+          "client private key is passphrase-protected and libssl exports no " &
+            "passphrase callback",
+      )
+    defer:
+      if hasCallback:
+        # SSL_new copies the pointer; `pass` dies here.
+        sslCtxSetDefaultPasswdCbUserdata(ctx, nil)
+    ErrClearError()
+    if SSL_CTX_use_PrivateKey_file(ctx, path.cstring, SSL_FILETYPE_PEM) != 1:
+      let reason = lastSslErrorText()
+      # The last entry is only "PEM lib"; the first tells a bad decrypt from an
+      # unsupported cipher.
+      let rootReason = sslErrorText(ERR_get_error())
+      raise newException(
+        IOError,
+        if pass.tooLong:
+          "sslPassword is too long for OpenSSL (len=" & $passphrase.len & ")"
+        elif pass.asked and passphrase.len == 0:
+          EncryptedKeyMsg
+        elif pass.asked and "key values mismatch" notin reason:
+          WrongPassphraseMsg & ", or an encryption or key type OpenSSL cannot read" &
+            rootReason
+        else:
+          "Failed to load client private key" & reason,
+      )
 
   proc driveTlsHandshake(socket: AsyncSocket, verifyingPeer, direct: bool) {.async.} =
     ## Drive deferred handshake to completion via BIO shuttling.
@@ -640,7 +701,7 @@ when hasTls:
       if config.sslCert.len > 0 and config.sslKey.len > 0:
         try:
           clientCert = loadCertificate(config.sslCert)
-          clientKey = loadPrivateKey(config.sslKey)
+          clientKey = loadPrivateKey(config.sslKey, config.sslPassword)
         except TLSStreamProtocolError as e:
           # Config-supplied PEM that will not decode is a config fault, same call
           # as `parseTrustAnchors`.
@@ -815,23 +876,7 @@ when hasTls:
               raise
                 newException(IOError, "Failed to load client certificate: " & certPath)
           if keyPath.len > 0:
-            if sslCtxSetDefaultPasswdCb != nil:
-              sslCtxSetDefaultPasswdCb(ctx.context, failPemPassphrase)
-            elif "ENCRYPTED" in config.sslKey:
-              # PKCS#8 "BEGIN ENCRYPTED PRIVATE KEY" / PKCS#1 "Proc-Type:
-              # 4,ENCRYPTED". Without the callback an encrypted key would
-              # freeze the event loop on a TTY prompt (see failPemPassphrase).
-              raise newException(
-                IOError,
-                "client private key is passphrase-protected; " &
-                  "only unencrypted keys are supported",
-              )
-            if SSL_CTX_use_PrivateKey_file(
-              ctx.context, keyPath.cstring, SSL_FILETYPE_PEM
-            ) != 1:
-              raise newException(
-                IOError, formatSslError("Failed to load client private key")
-              )
+            loadClientKey(ctx.context, keyPath, config.sslKey, config.sslPassword)
             if SSL_CTX_check_private_key(ctx.context) != 1:
               raise
                 newException(IOError, "Client certificate and private key do not match")

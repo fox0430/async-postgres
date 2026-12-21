@@ -172,7 +172,8 @@ on chronos.
 The [API docs](https://fox0430.github.io/async-postgres/async_postgres.html#async-backend)
 list every TLS difference and the stderr-only downgrade notices, and show how
 to catch the `sslmode=prefer` plaintext fallback with `conn.sslEnabled`.
-`ConnConfig.sslCert` / `sslKey` describe client certificates (mTLS).
+`ConnConfig.sslCert` / `sslKey` describe client certificates (mTLS);
+`sslPassword` (`sslpassword` in a DSN) decrypts a passphrase-protected key.
 
 ## Examples
 

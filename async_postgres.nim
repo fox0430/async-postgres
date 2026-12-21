@@ -58,6 +58,10 @@
 ## Client cert, key, root CA   Staged as temp files (owner-only on     Decoded in memory
 ##                             POSIX, ``/dev/shm`` preferred on
 ##                             Linux), deleted once loaded
+## Encrypted client key        Whatever OpenSSL decrypts with          PKCS#8 (``ENCRYPTED PRIVATE KEY``)
+##                             ``sslPassword``, up to its passphrase   with PBES2, PBKDF2 (HMAC-SHA1 or
+##                             buffer (1024 bytes)                     SHA224 to SHA512) and AES-CBC only;
+##                                                                     ``PgConfigError`` otherwise
 ## ALPN ``postgresql``         Sent unless libssl lacks                Always sent
 ##                             ``SSL_CTX_set_alpn_protos`` (then
 ##                             traditional mode sends none and
