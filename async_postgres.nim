@@ -24,7 +24,8 @@
 ##                             ``PgConfigError``, unless               sockets; ``sslAllow`` fails
 ##                             ``sslMaxProtocolVersion`` overrides     on its TLS attempt only,
 ##                             it (``sslPrefer`` still takes a         unless auth needs TLS)
-##                             server without TLS in plaintext;
+##                             server without TLS in plaintext,
+##                             unless ``sslCertRequired``;
 ##                             ``sslAllow`` as on chronos)
 ## Expired/not-yet-valid cert  Accepted (not verified) under           Handshake fails with
 ##                             ``allow``/``prefer``, and ``require``   ``PgConnectionError``
@@ -66,6 +67,9 @@
 ##                             on each connection and checked for      wherever a CA is checked (BearSSL
 ##                             the whole chain wherever a CA is        cannot check revocation)
 ##                             checked
+## ``sslCertRequired``         ``PgConfigError`` if libssl lacks       Always supported; also refuses when
+##                             ``SSL_set_cert_cb``; checks only that   an EC client key fits no signature
+##                             the server asked, as libpq does         algorithm the server accepts
 ## ALPN ``postgresql``         Sent unless libssl lacks                Always sent
 ##                             ``SSL_CTX_set_alpn_protos`` (then
 ##                             traditional mode sends none and
@@ -134,10 +138,10 @@
 ## ``PgTracer.onConnectEnd`` can only observe it (``data.conn`` when
 ## ``data.err`` is nil). All three run after the startup and authentication
 ## exchange has crossed the plaintext link: only ``sslmode=require`` or
-## stronger prevents that. The LISTEN pump's in-place reconnect skips the
-## first two, and ``onConnectEnd`` then gets a temporary connection, not the
-## listener: check the listener in ``conn.onReconnect``, which fires once its
-## channels are re-listened.
+## stronger, or ``sslCertRequired``, prevents that. The LISTEN pump's in-place
+## reconnect skips the first two, and ``onConnectEnd`` then gets a temporary
+## connection, not the listener: check the listener in ``conn.onReconnect``,
+## which fires once its channels are re-listened.
 ##
 ## Quick Start
 ## ===========

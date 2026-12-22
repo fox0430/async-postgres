@@ -11,6 +11,7 @@ import ../async_postgres/pg_connection {.all.}
 import ../async_postgres/pg_connection/ssl {.all.}
 import ../async_postgres/pg_connection/lifecycle {.all.}
 from ../async_postgres/pg_connection/buffer_io import oneLine
+import ../async_postgres/pg_connection/simple_query {.all.}
 import ./clear_pg_env
 
 import std/importutils
@@ -35,6 +36,7 @@ when hasChronos:
   import chronos/streams/tlsstream
   import bearssl/abi/bearssl_ssl as bssl
   import bearssl/[ec, x509]
+  from bearssl/brssl import x509NoanchorInit
 
 when hasAsyncDispatch:
   import std/asyncnet
@@ -70,6 +72,13 @@ when defined(posix):
       text = readFile(path)
       removeFile(path)
     text
+
+proc canSeeCertRequest(): bool =
+  ## Without the symbol (Apple's system libssl) sslcertmode=require is refused.
+  when hasChronos:
+    true
+  else:
+    sslSetCertCb != nil
 
 suite "SslMode and ConnConfig defaults":
   test "ConnConfig zero init":
@@ -580,7 +589,7 @@ suite "SSL negotiation - pre-TLS byte injection":
 
   test "data trailing an 'N' reply is rejected in every sslmode":
     # One segment so chronos's `readOnce` pulls the extra bytes in.
-    proc testBody(mode: SslMode): Future[ref PgError] {.async.} =
+    proc testBody(mode: SslMode, certRequired = false): Future[ref PgError] {.async.} =
       let ms = startMockServer()
 
       proc serverHandler() {.async.} =
@@ -605,6 +614,17 @@ suite "SSL negotiation - pre-TLS byte injection":
             readCert("ca.crt")
           else:
             "",
+        sslCert:
+          if certRequired:
+            readCert("server.crt")
+          else:
+            "",
+        sslKey:
+          if certRequired:
+            readCert("server.key")
+          else:
+            "",
+        sslCertRequired: certRequired,
       )
 
       try:
@@ -627,6 +647,13 @@ suite "SSL negotiation - pre-TLS byte injection":
       else:
         check err.parent of PgSecurityError
         check err of PgSecurityError
+
+    # sslcertmode=require makes TLS mandatory under prefer too.
+    if canSeeCertRequest():
+      let err = waitFor testBody(sslPrefer, certRequired = true)
+      require err != nil
+      check "after SSL refusal" in err.msg
+      check err of PgSecurityError
 
 proc connectBeforeSsl(
     config: ConnConfig, direct = false
@@ -2518,6 +2545,19 @@ when hasAsyncDispatch and defined(ssl):
           passed = false
         check applied == passed
 
+    test "the pre-dial check skips prefer only while plaintext is allowed":
+      # An empty range, which `connect` itself would refuse earlier.
+      var config = ConnConfig(
+        host: "h",
+        sslMode: sslPrefer,
+        sslMinProtocolVersion: some(sslTls13),
+        sslMaxProtocolVersion: some(sslTls12),
+      )
+      checkTlsVersionBoundsSupported(config)
+      config.sslCertRequired = true
+      expect PgConfigError:
+        checkTlsVersionBoundsSupported(config)
+
   suite "SSL driveTlsHandshake (OpenSSL backend)":
     # `wrapConnectedSocket` defers the TLS handshake until the first
     # send/recv on the AsyncSocket. `driveTlsHandshake` completes it up
@@ -3603,11 +3643,21 @@ template withCertEnv(file, dir: string, body: untyped) =
       setCertEnv(name, val)
 
 when hasChronos:
+  var
+    anyCaDn = [0x30'u8, 0] ## An empty DN.
+    anyCaName = X500Name(data: addr anyCaDn[0], len: uint(anyCaDn.len))
+
   proc serveTlsStartup(
-      ms: MockServer, key: TLSPrivateKey, cert: TLSCertificate, hangUp = false
+      ms: MockServer,
+      key: TLSPrivateKey,
+      cert: TLSCertificate,
+      hangUp = false,
+      askCert = false,
+      startupSeen: ref bool = nil,
   ) {.async.} =
     ## Answer one SSLRequest, then a StartupMessage over TLS with ReadyForQuery
     ## (``hangUp``: by closing, as a pooler refusing the version does).
+    ## ``askCert``: request a client certificate, accepting any.
     let st = await ms.accept()
     let reader = newAsyncStreamReader(st)
     let writer = newAsyncStreamWriter(st)
@@ -3618,9 +3668,19 @@ when hasChronos:
       tls = newTLSServerAsyncStream(
         reader, writer, key, cert, minVersion = TLSVersion.TLS12
       )
+      if askCert:
+        x509MinimalInitFull(tls.x509, nil, 0)
+        x509NoanchorInit(tls.xwc, X509ClassPointerConst(addr tls.x509.vtable))
+        sslEngineSetX509(tls.scontext.eng, X509ClassPointerConst(addr tls.xwc.vtable))
+        # A server context cannot check the client's signature by default.
+        sslEngineSetDefaultRsavrfy(tls.scontext.eng)
+        # BearSSL asks for a certificate only with a CA name to list.
+        sslServerSetTrustAnchorNames(tls.scontext, addr anyCaName, 1)
       await tls.handshake()
       var lenBuf = newSeq[byte](4)
       await tls.reader.readExactly(addr lenBuf[0], 4)
+      if startupSeen != nil:
+        startupSeen[] = true
       discard await tls.reader.read(decodeInt32(lenBuf, 0) - 4)
       if hangUp:
         raise newException(CatchableError, "hang up")
@@ -3640,7 +3700,11 @@ when hasChronos:
 
 elif hasAsyncDispatch:
   proc serveTlsStartup(
-      ms: MockServer, hangUp = false, certFile = "server.crt"
+      ms: MockServer,
+      hangUp = false,
+      certFile = "server.crt",
+      askCert = false,
+      startupSeen: ref bool = nil,
   ) {.async.} =
     ## As the chronos one, with OpenSSL.
     let st = await ms.accept()
@@ -3648,12 +3712,19 @@ elif hasAsyncDispatch:
       discard await readN(st, 8)
       await sendBytes(st, @[byte('S')])
       let ctx = newContext(
-        verifyMode = CVerifyNone,
+        verifyMode = if askCert: CVerifyPeer else: CVerifyNone,
         certFile = CertDir / certFile,
         keyFile = CertDir / "server.key",
+        caFile =
+          if askCert:
+            CertDir / "ca.crt"
+          else:
+            "",
       )
       wrapConnectedSocket(ctx, st, handshakeAsServer)
       let lenBuf = await readN(st, 4)
+      if startupSeen != nil:
+        startupSeen[] = true
       discard await readN(st, decodeInt32(lenBuf, 0) - 4)
       if hangUp:
         raise newException(CatchableError, "hang up")
@@ -3753,9 +3824,15 @@ proc connectHangUpOverTls(): ref CatchableError =
     waitFor testBody()
   res
 
-proc connectWithClientKey(keyFile, passphrase: string): ref CatchableError =
+proc connectWithClientKey(
+    keyFile, passphrase: string,
+    askCert = false,
+    required = false,
+    maxVersion = none(SslProtocolVersion),
+    startupSeen: ref bool = nil,
+): ref CatchableError =
   ## Load `server.crt` and `keyFile` as the client certificate, then finish the
-  ## handshake and startup.
+  ## handshake and startup. `askCert`: the server requests it.
   let cert = readCert("server.crt")
   let key = readCert(keyFile)
   var res: ref CatchableError
@@ -3770,6 +3847,8 @@ proc connectWithClientKey(keyFile, passphrase: string): ref CatchableError =
       sslCert: cert,
       sslKey: key,
       sslPassword: passphrase,
+      sslCertRequired: required,
+      sslMaxProtocolVersion: maxVersion,
       connectTimeout: seconds(5),
     )
     try:
@@ -3784,13 +3863,15 @@ proc connectWithClientKey(keyFile, passphrase: string): ref CatchableError =
   when hasChronos:
     proc testBody(key: TLSPrivateKey, cert: TLSCertificate) {.async.} =
       let ms = startMockServer()
-      await body(ms, serveTlsStartup(ms, key, cert))
+      await body(
+        ms, serveTlsStartup(ms, key, cert, askCert = askCert, startupSeen = startupSeen)
+      )
 
     waitFor testBody(loadPrivateKey(readCert("server.key")), loadCertificate(cert))
   else:
     proc testBody() {.async.} =
       let ms = startMockServer()
-      await body(ms, serveTlsStartup(ms))
+      await body(ms, serveTlsStartup(ms, askCert = askCert, startupSeen = startupSeen))
 
     waitFor testBody()
   res
@@ -3827,6 +3908,242 @@ suite "passphrase-protected client key":
       let err = connectWithClientKey("encrypted.key", "test")
       check err of PgConfigError
       check WrongPassphraseMsg notin err.msg
+
+proc connectRequiredCertRefusedTls(): tuple[err: ref CatchableError, extra: int] =
+  ## prefer with sslCertRequired to a server answering 'N'. `extra`: bytes the
+  ## client sent after that.
+  var err: ref CatchableError
+  var extra = 0
+
+  proc testBody() {.async.} =
+    let ms = startMockServer()
+
+    proc serverHandler() {.async.} =
+      let st = await ms.accept()
+      try:
+        discard await readN(st, 8)
+        await sendBytes(st, @[byte('N')])
+        extra = (await readN(st, 1)).len
+      except CatchableError:
+        discard
+      await closeClient(st)
+
+    let serverFut = serverHandler()
+    try:
+      let conn = await connect(
+        ConnConfig(
+          host: "127.0.0.1",
+          port: ms.port,
+          user: "test",
+          database: "test",
+          sslMode: sslPrefer,
+          sslCert: readCert("server.crt"),
+          sslKey: readCert("server.key"),
+          sslCertRequired: true,
+          connectTimeout: seconds(5),
+        )
+      )
+      await conn.close()
+    except CatchableError as e:
+      err = e
+    await serverFut.wait(seconds(5))
+    await closeServer(ms)
+
+  waitFor testBody()
+  (err, extra)
+
+when hasAsyncDispatch:
+  var certCbSet, certCbCleared = 0
+
+  proc countCertCb(ssl: SslPtr, cb: CertCb, arg: pointer) {.cdecl, raises: [].} =
+    if cb == nil:
+      inc certCbCleared
+    else:
+      inc certCbSet
+
+  proc cancelStalledTls(): tuple[err: ref CatchableError, sslRequestSeen: bool] =
+    ## A cancel over TLS timing out on a server that stalls after 'S'.
+    var res: tuple[err: ref CatchableError, sslRequestSeen: bool]
+
+    proc testBody() {.async.} =
+      let ms = startMockServer()
+
+      proc serverHandler() {.async.} =
+        let st = await ms.accept()
+        try:
+          discard await readN(st, 8)
+          res.sslRequestSeen = true
+          await sendBytes(st, @[byte('S')])
+          while (await st.recv(4096)).len > 0:
+            discard
+        except CatchableError:
+          discard
+        await closeClient(st)
+
+      let serverFut = serverHandler()
+      let conn = PgConnection(
+        host: "127.0.0.1",
+        port: ms.port,
+        cancelKey: @[0'u8, 0, 0, 1],
+        sslEnabled: true,
+        config: ConnConfig(
+          sslMode: sslRequire,
+          sslCert: readCert("server.crt"),
+          sslKey: readCert("server.key"),
+          sslCertRequired: true,
+        ),
+      )
+      try:
+        await conn.cancelWithin(milliseconds(500))
+      except CatchableError as e:
+        res.err = e
+      await serverFut.wait(seconds(5))
+      # The abandoned handshake unwinds after the close.
+      await sleepAsync(milliseconds(50))
+      await closeServer(ms)
+
+    waitFor testBody()
+    res
+
+suite "sslcertmode=require":
+  when hasAsyncDispatch:
+    test "a cancel timing out mid-handshake leaves the freed SSL alone":
+      let slot = unsafeAddr sslSetCertCb # a `let`
+      let saved = slot[]
+      slot[] = countCertCb
+      certCbSet = 0
+      certCbCleared = 0
+      defer:
+        slot[] = saved
+      let (err, sslRequestSeen) = cancelStalledTls()
+      require err != nil
+      checkpoint err.msg
+      check err of PgTimeoutError
+      check sslRequestSeen
+      check certCbSet == 1 # else the cancel never reached the handshake
+      check certCbCleared == 0
+
+  test "a certificate the server asked for connects":
+    if not canSeeCertRequest():
+      skip()
+    else:
+      for version in [none(SslProtocolVersion), some(sslTls12)]:
+        checkpoint $version
+        let err = connectWithClientKey(
+          "server.key", "", askCert = true, required = true, maxVersion = version
+        )
+        if err != nil:
+          checkpoint err.msg
+        check err == nil
+
+  test "a server asking for none is refused before the StartupMessage":
+    if not canSeeCertRequest():
+      skip()
+    else:
+      for version in [none(SslProtocolVersion), some(sslTls12)]:
+        checkpoint $version
+        let seen = new(bool)
+        let err = connectWithClientKey(
+          "server.key", "", required = true, maxVersion = version, startupSeen = seen
+        )
+        require err != nil
+        check err of PgSecurityError
+        check "server did not request a client certificate" in err.msg
+        check not seen[]
+
+  test "without it, a server asking for none is accepted":
+    let seen = new(bool)
+    check connectWithClientKey("server.key", "", startupSeen = seen) == nil
+    check seen[]
+
+  test "a certificate asked for but not sent is refused":
+    checkClientCertSent(requested = true, sent = true)
+    for (requested, text) in [(true, "was not sent"), (false, "did not request")]:
+      var msg = ""
+      try:
+        checkClientCertSent(requested, sent = false)
+      except PgSecurityError as e:
+        msg = e.msg
+      check text in msg
+
+  when hasChronos:
+    test "a certificate sent for static ECDH counts as sent":
+      check choseClientCert(authType = 0, hashId = 0xFF) # BR_AUTH_ECDH
+      check choseClientCert(authType = 3, hashId = 4) # ECDSA, SHA-256
+      check not choseClientCert(authType = 0, hashId = 0)
+
+  test "under prefer, a server without TLS gets no plaintext fallback":
+    if not canSeeCertRequest():
+      skip()
+    else:
+      let (err, extra) = connectRequiredCertRefusedTls()
+      require err != nil
+      check err of PgSecurityError
+      check "server does not support SSL" in err.msg
+      check extra == 0
+
+  test "a config that would send no certificate fails before the dial":
+    for mode in [sslDisable, sslAllow, sslPrefer, sslRequire]:
+      for direct in [false, true]:
+        checkpoint $mode & ", direct: " & $direct
+        let (err, _, dialed) = connectBeforeSsl(
+          ConnConfig(
+            host: "127.0.0.1",
+            user: "test",
+            database: "test",
+            sslMode: mode,
+            sslCertRequired: true,
+          ),
+          direct,
+        )
+        require err != nil
+        check err of PgConfigError
+        check (
+          if mode in {sslDisable, sslAllow}: "needs sslmode of prefer or stronger"
+          else: "needs a client certificate"
+        ) in err.msg
+        check not dialed
+
+  test "a Unix-socket host fails alone, not the whole host list":
+    if not canSeeCertRequest():
+      skip()
+    else:
+      let (err, sslRequestSeen, _) = connectBeforeSsl(
+        ConnConfig(
+          hosts: @[HostEntry(host: "/nonexistent"), HostEntry(host: "127.0.0.1")],
+          user: "test",
+          database: "test",
+          sslMode: sslPrefer,
+          sslCert: readCert("server.crt"),
+          sslKey: readCert("server.key"),
+          sslCertRequired: true,
+        )
+      )
+      require err != nil
+      check not (err of PgConfigError)
+      check "Unix-socket connection has no TLS" in err.msg
+      check sslRequestSeen
+
+  test "only Unix-socket hosts are a config fault":
+    for hosts in [
+      @[HostEntry(host: "/nonexistent")],
+      @[HostEntry(host: "/nonexistent"), HostEntry(host: "/nonexistent2")],
+    ]:
+      let (err, _, dialed) = connectBeforeSsl(
+        ConnConfig(
+          hosts: hosts,
+          user: "test",
+          database: "test",
+          sslMode: sslPrefer,
+          sslCert: readCert("server.crt"),
+          sslKey: readCert("server.key"),
+          sslCertRequired: true,
+        )
+      )
+      require err != nil
+      check err of PgConfigError
+      check "Unix-socket connection has no TLS" in err.msg
+      check not dialed
 
 suite "protocol version hint over TLS":
   test "a hang-up on the StartupMessage carries the hint":

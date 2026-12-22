@@ -634,6 +634,7 @@ async_postgres/pg_connection/types.nim	ConnConfig.password
 async_postgres/pg_connection/types.nim	ConnConfig.port
 async_postgres/pg_connection/types.nim	ConnConfig.requireAuth
 async_postgres/pg_connection/types.nim	ConnConfig.sslCert
+async_postgres/pg_connection/types.nim	ConnConfig.sslCertRequired
 async_postgres/pg_connection/types.nim	ConnConfig.sslCrlDir
 async_postgres/pg_connection/types.nim	ConnConfig.sslCrlFile
 async_postgres/pg_connection/types.nim	ConnConfig.sslKey

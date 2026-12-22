@@ -508,6 +508,7 @@ proc hostConfig(config: ConnConfig, entry: HostEntry, validated = false): ConnCo
         checkSslMinProtocolSupported(result)
         checkSslCrlSupported(result)
         checkCrlFunctionsPresent(result)
+        checkCertCallbackPresent(result)
         checkTlsVersionBoundsSupported(result)
 
   if entry.hostaddr.len > 0 and entry.hostaddr[0] == '/':
@@ -521,6 +522,13 @@ proc hostConfig(config: ConnConfig, entry: HostEntry, validated = false): ConnCo
       "Invalid hostaddr: must be a numeric IP address, not a Unix socket path (use host for Unix sockets): " &
         entry.hostaddr,
     )
+  if result.sslCertRequired and isUnixSocket(entry.dialAddr):
+    const msg =
+      "sslcertmode=require: a Unix-socket connection has no TLS to send the client certificate over"
+    if result.onlyUnixSockets:
+      raise newException(PgConfigError, msg)
+    # Per host, not a config fault: another entry is TCP.
+    raise newException(PgSecurityError, msg)
 
 type AllowLeg = enum
   ## Which leg of sslmode=allow's plaintext-then-TLS sequence a call runs.
@@ -972,6 +980,8 @@ proc connectToHost*(config: ConnConfig, entry: HostEntry): Future[PgConnection] 
   ## On Unix sockets TLS is skipped (libpq parity); if ``sslCert`` is set a
   ## stderr warning is emitted because the client certificate is not sent,
   ## unless ``parseDsn`` took it from libpq's default ``postgresql.crt``.
+  ## With ``sslCertRequired`` the call fails instead: ``PgSecurityError``, or
+  ## ``PgConfigError`` when ``config`` names only Unix sockets.
   ## A ``credentialsProvider`` is called without a timeout.
   if config.credentialsProvider == nil:
     return

@@ -230,7 +230,6 @@ suite "parseDsn: environment variables":
   test "a libpq keyword asking for an unapplied check is rejected":
     for (name, val) in [
       ("PGREQUIREPEER", "postgres"),
-      ("PGSSLCERTMODE", "require"),
       ("PGSSLMAXPROTOCOLVERSION", "TLSv1.1"),
       ("PGGSSENCMODE", "require"),
     ]:
@@ -858,11 +857,33 @@ suite "parseDsn: libpq keywords this client lacks, in the string":
   test "one asking for a check this client would not make is rejected":
     for (dsn, key) in [
       ("host=h requirepeer=postgres", "requirepeer"),
-      ("postgresql://h/db?sslcertmode=require", "sslcertmode"),
       ("host=h gssencmode=require", "gssencmode"),
     ]:
       let msg = parseError(dsn, DsnEnv())
       check msg == key & " is not supported by this client"
+
+  test "sslcertmode=require sets sslCertRequired, the last value winning":
+    check parseDsn("postgresql://h/db?sslcertmode=require", false).sslCertRequired
+    for mode in ["allow", "disable"]:
+      check not parseDsn("host=h sslcertmode=" & mode, false).sslCertRequired
+      check not parseDsn("host=h sslcertmode=require sslcertmode=" & mode, false).sslCertRequired
+    let env = fakeEnv({"PGSSLCERTMODE": "require"})
+    check parseDsnWith("host=h", env).sslCertRequired
+    check not parseDsnWith("host=h sslcertmode=allow", env).sslCertRequired
+
+  test "sslcertmode=require under a mode sending no certificate names its source":
+    const fault = "sslcertmode=require needs sslmode of prefer or stronger (got "
+    let env = fakeEnv({"PGSSLCERTMODE": "require"})
+    for mode in ["disable", "allow"]:
+      check parseError("host=h sslmode=" & mode, env) ==
+        "PGSSLCERTMODE: " & fault & mode & ")"
+      check parseError("host=h sslcertmode=require sslmode=" & mode, DsnEnv()) ==
+        fault & mode & ")"
+      # No TLS over a Unix socket: `connect` reports that instead.
+      check parseDsnWith("host=/tmp sslmode=" & mode, env).sslCertRequired
+    check parseError(
+      "host=h", fakeEnv({"PGSSLCERTMODE": "require", "PGSSLMODE": "disable"})
+    ) == "PGSSLCERTMODE, PGSSLMODE: " & fault & "disable)"
 
   test "a value libpq refuses too is reported as invalid":
     for (dsn, key) in [
