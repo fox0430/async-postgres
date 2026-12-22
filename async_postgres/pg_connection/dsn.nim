@@ -79,13 +79,19 @@ proc parseAuthMethod(s: string, where = ""): AuthMethod =
 
 proc parseRequireAuth(s: string): set[AuthMethod] =
   ## Parse a comma-separated list of auth method names into a set
-  ## (libpq `require_auth` syntax; negation prefix `!` is not yet supported).
-  ## Empty input returns the empty set (allow any).
+  ## (libpq `require_auth` syntax). Entries all prefixed with `!` name the
+  ## methods to refuse instead, leaving every other one allowed.
+  ## Empty input, or refusing only methods this client never answers, returns
+  ## the empty set (allow any).
   if s.len == 0:
     return {}
   let entries = s.split(',')
+  let negated = entries[0].strip().startsWith('!')
+  var refused: seq[string]
+  if negated:
+    result = {low(AuthMethod) .. high(AuthMethod)}
   for i, raw in entries:
-    let tok = raw.strip()
+    var tok = raw.strip()
     let where =
       if entries.len > 1:
         " (element #" & $i & ")"
@@ -96,7 +102,44 @@ proc parseRequireAuth(s: string): set[AuthMethod] =
         PgConfigError,
         "Empty entry in require_auth list" & where & " (len=" & $s.len & ")",
       )
-    result.incl(parseAuthMethod(tok, where))
+    if tok.startsWith('!') != negated:
+      raise newException(
+        PgConfigError,
+        "require_auth cannot mix negated (!) and non-negated methods" & where,
+      )
+    if not negated:
+      result.incl(parseAuthMethod(tok, where))
+      continue
+    tok = tok.substr(1)
+    if tok in refused:
+      # As libpq: likely a typo that leaves some other method allowed.
+      raise newException(
+        PgConfigError, "require_auth method is specified more than once" & where
+      )
+    refused.add tok
+    case tok
+    of "gss", "sspi", "oauth":
+      discard # libpq's names for methods this client never answers
+    of "scram-sha-256":
+      result = result - {amScramSha256, amScramSha256Plus}
+    else:
+      result.excl(parseAuthMethod(tok, where))
+  if not negated:
+    return
+  if amScramSha256 in result and amScramSha256Plus notin result:
+    # amScramSha256 admits it too, so the set cannot leave it out alone.
+    raise newException(
+      PgConfigError,
+      "require_auth cannot negate scram-sha-256-plus alone; remove " &
+        "!scram-sha-256-plus and set channel_binding=disable instead",
+    )
+  if result == {low(AuthMethod) .. high(AuthMethod)}:
+    return {}
+  if result == {}:
+    # The empty set would allow any method.
+    raise newException(
+      PgConfigError, "require_auth refuses every method this client supports"
+    )
 
 proc parseTargetSessionAttrs(s: string): TargetSessionAttrs =
   case s
@@ -2028,6 +2071,11 @@ proc parseDsn*(dsn: string, environment = true): ConnConfig =
   ## ``sslmode=disable`` or every host is a Unix socket; under
   ## ``sslmode=allow`` only its TLS attempt fails, unless ``channel_binding``
   ## or ``require_auth`` needs TLS).
+  ## ``require_auth`` entries all prefixed with ``!`` name the methods to
+  ## refuse. ``!scram-sha-256`` refuses SCRAM-SHA-256-PLUS with it;
+  ## ``!scram-sha-256-plus`` without it is a ``PgConfigError`` (set
+  ## ``channel_binding=disable`` in its place), as is refusing every method
+  ## this client supports.
   ## ``tcp_user_timeout`` is read only as libpq reads it, for a TCP host with
   ## keepalives on (a malformed value there is a ``PgConfigError``), into
   ## ``ConnConfig.tcpUserTimeout``; it is applied to the socket on Linux, as

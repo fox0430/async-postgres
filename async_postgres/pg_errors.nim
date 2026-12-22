@@ -113,8 +113,10 @@ type
     ##
     ## It names the requirement that failed, not whether a misconfiguration or
     ## a MITM caused it. The server's own refusals (a TLS alert, a wrong
-    ## password) stay plain ``PgConnectionError``. Per host: ``connect`` fails
-    ## over past it, where libpq stops.
+    ## password) stay plain ``PgConnectionError``, as does a server offering
+    ## only SASL mechanisms this client lacks (``OAUTHBEARER``) while
+    ## ``require_auth`` allows SCRAM and ``channel_binding`` is not ``require``.
+    ## Per host: ``connect`` fails over past it, where libpq stops.
 
   PgUnavailableError* = object of PgConnectionError
     ## The server could not take the session now or went away (a lost
@@ -527,8 +529,8 @@ func retryAdvice*(e: ref CatchableError): RetryAdvice {.raises: [], gcsafe.} =
   ## decide whether to keep going.
   ##
   ## A ``PgSecurityError`` is ``raUnclear`` even where it recurs for the same
-  ## config: ``require_auth`` or ``channel_binding=require`` the server does
-  ## not meet, a verified SSL connection without a host name. Some clear on a
+  ## config: a server auth method ``require_auth`` refuses, an unmet
+  ## ``channel_binding=require``, a verified SSL connection without a host name. Some clear on a
   ## server-side change (SSL or SCRAM turned on) and the error does not say
   ## which, so a loop meets the rest on every attempt: bound it. A requirement
   ## no server can meet is a ``PgConfigError`` before any dial, so ``raStop``.

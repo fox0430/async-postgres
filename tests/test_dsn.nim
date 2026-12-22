@@ -587,6 +587,8 @@ suite "parseDsn":
   test "query param require_auth tolerates whitespace":
     let cfg = parseDsn("postgresql://host/db?require_auth=scram-sha-256,%20md5")
     check cfg.requireAuth == {amScramSha256, amMd5}
+    check parseDsn("postgresql://host/db?require_auth=!none,%20!md5").requireAuth ==
+      {amPassword, amScramSha256, amScramSha256Plus}
 
   test "integer keywords take surrounding spaces and a sign, as libpq does":
     let cfg = parseDsn(
@@ -1636,6 +1638,21 @@ suite "parseDsn parameter values in both syntaxes":
       requireAuth,
       {amScramSha256, amScramSha256Plus},
     )
+    const anyAuth = {low(AuthMethod) .. high(AuthMethod)}
+    for (val, allowed) in [
+      ("!password", anyAuth - {amPassword}),
+      ("!password,!md5", {amNone, amScramSha256, amScramSha256Plus}),
+      ("!none", anyAuth - {amNone}),
+      # Takes SCRAM-SHA-256-PLUS with it, as allowing it does.
+      ("!scram-sha-256", {amNone, amPassword, amMd5}),
+      ("!scram-sha-256,!scram-sha-256-plus", {amNone, amPassword, amMd5}),
+      ("!scram-sha-256-plus,!scram-sha-256", {amNone, amPassword, amMd5}),
+      # Never answered by this client, so nothing to take away: allow any.
+      ("!gss", {}),
+      ("!gss,!sspi,!oauth", {}),
+      ("!gss,!md5", anyAuth - {amMd5}),
+    ]:
+      accepts("require_auth=" & val, requireAuth, allowed)
     accepts("connect_timeout=30", connectTimeout, seconds(30))
     # libpq waits indefinitely for zero or less, and bounds it to a C int.
     accepts("connect_timeout=0", connectTimeout, ZeroDuration)
@@ -1653,14 +1670,36 @@ suite "parseDsn parameter values in both syntaxes":
 
   test "malformed and out-of-range values are config faults":
     for param in [
-      "sslmode=bogus", "sslsni=bogus", "channel_binding=bogus", "sslnegotiation=bogus",
-      "require_auth=sha1", "require_auth=md5,,password", "connect_timeout=abc",
-      "connect_timeout=2147483648", "connect_timeout=99999999999999999999",
-      "keepalives=abc", "keepalives_idle=abc", "keepalives_interval=abc",
-      "keepalives_count=abc", "keepalives_idle=-1", "keepalives_interval=-1",
-      "keepalives_count=-1", "keepalives_idle=2147483648",
-      "keepalives_interval=2147483648", "keepalives_count=2147483648",
-      "max_message_size=abc", "max_message_size=-1", "max_scram_iterations=abc",
+      "sslmode=bogus",
+      "sslsni=bogus",
+      "channel_binding=bogus",
+      "sslnegotiation=bogus",
+      "require_auth=sha1",
+      "require_auth=md5,,password",
+      "require_auth=!",
+      "require_auth=!sha1",
+      "require_auth=!!md5",
+      "require_auth=gss",
+      # An empty set would allow any method.
+      "require_auth=!none,!password,!md5,!scram-sha-256",
+      "require_auth=!none,!password,!md5,!scram-sha-256,!scram-sha-256-plus",
+      "require_auth=!scram-sha-256-plus",
+      "connect_timeout=abc",
+      "connect_timeout=2147483648",
+      "connect_timeout=99999999999999999999",
+      "keepalives=abc",
+      "keepalives_idle=abc",
+      "keepalives_interval=abc",
+      "keepalives_count=abc",
+      "keepalives_idle=-1",
+      "keepalives_interval=-1",
+      "keepalives_count=-1",
+      "keepalives_idle=2147483648",
+      "keepalives_interval=2147483648",
+      "keepalives_count=2147483648",
+      "max_message_size=abc",
+      "max_message_size=-1",
+      "max_scram_iterations=abc",
       "max_scram_iterations=-1",
     ]:
       for dsn in dsnForms(param):
@@ -2075,6 +2114,13 @@ suite "DSN parse failures omit secret content":
       ("hostaddr=10.0.0.1,/tmp", "Invalid hostaddr (element #1):"),
       ("require_auth=md5,,password", "Empty entry in require_auth list (element #1)"),
       ("require_auth=md5,bogus", "Invalid require_auth method (element #1)"),
+      ("require_auth=!md5,!bogus", "Invalid require_auth method (element #1)"),
+      ("require_auth=!md5,", "Empty entry in require_auth list (element #1)"),
+      ("require_auth=!md5,password", "non-negated methods (element #1)"),
+      ("require_auth=md5,!password", "non-negated methods (element #1)"),
+      ("require_auth=!md5,!md5", "specified more than once (element #1)"),
+      ("require_auth=!gss,!gss", "specified more than once (element #1)"),
+      ("require_auth=!md5,!scram-sha-256-plus", "set channel_binding=disable instead"),
       ("postgresql://h1,h2:bogus/db", "Invalid port in DSN (element #1)"),
     ]:
       let msg = configError(

@@ -2132,6 +2132,34 @@ suite "selectScramMechanism":
         err = e
       require err != nil
       check not (err of PgSecurityError)
+      check "(offered: @[\"OAUTHBEARER\"])" in err.msg
+
+  test "require_auth refuses an unsupported mechanism only when it rules out SCRAM":
+    const anyAuth = {low(AuthMethod) .. high(AuthMethod)}
+    for (allowed, offered, refused) in [
+      (anyAuth - {amPassword}, "OAUTHBEARER", false),
+      ({amScramSha256}, "OAUTHBEARER", false),
+      ({amScramSha256Plus}, "OAUTHBEARER", false),
+      ({amMd5}, "OAUTHBEARER", true),
+      ({amMd5}, "SCRAM-SHA-256", true),
+      ({amScramSha256Plus}, "SCRAM-SHA-256", true),
+    ]:
+      checkpoint $allowed & " " & offered
+      var err: ref PgConnectionError
+      try:
+        discard selectScramMechanism(
+          sslEnabled = false,
+          serverCertDer = @[],
+          saslMechanisms = @[offered],
+          mode = cbPrefer,
+          allowed = allowed,
+        )
+      except PgConnectionError as e:
+        err = e
+      require err != nil
+      check (err of PgSecurityError) == refused
+      check ("refused by require_auth (allowed: " in err.msg) == refused
+      check offered in err.msg
 
   test "a lone SCRAM-SHA-256-PLUS the server offered is no PgSecurityError":
     # Unusable (binding off, or no certificate), but nothing refused.

@@ -3,7 +3,7 @@
 ## PG-less: `filterSaslByRequireAuth`, `selectScramMechanism`, and
 ## `orderedHosts` are pure and need no server.
 
-import std/unittest
+import std/[strutils, unittest]
 
 import ../async_postgres/pg_connection
 import ../async_postgres/pg_connection/lifecycle {.all.}
@@ -24,6 +24,35 @@ suite "lifecycle: filterSaslByRequireAuth":
     let offered = @["SCRAM-SHA-256", "FUTURE-MECH"]
     check filterSaslByRequireAuth(offered, {amScramSha256}) == @["SCRAM-SHA-256"]
     check filterSaslByRequireAuth(offered, {amScramSha256Plus}).len == 0
+
+suite "lifecycle: require_auth refusal message":
+  test "methods are spelled as in a DSN":
+    let allowed = parseDsn("host=h require_auth=!md5").requireAuth
+    var msg = ""
+    try:
+      enforceAuthAllowed(amMd5, allowed)
+    except PgSecurityError as e:
+      msg = e.msg
+    check msg ==
+      "server requested auth method 'md5' refused by require_auth " &
+      "(allowed: none,password,scram-sha-256,scram-sha-256-plus)"
+
+  test "the allowed list parses back to the same set":
+    for authMethod in AuthMethod:
+      check parseDsn("host=h require_auth=" & dsnList({authMethod})).requireAuth ==
+        {authMethod}
+    const several = {amNone, amMd5, amScramSha256}
+    check parseDsn("host=h require_auth=" & dsnList(several)).requireAuth == several
+
+  test "a refused SASL offer names the allowed methods as in a DSN":
+    var msg = ""
+    try:
+      discard selectScramMechanism(
+        false, [], @["SCRAM-SHA-256"], cbPrefer, {amPassword, amMd5}
+      )
+    except PgSecurityError as e:
+      msg = e.msg
+    check "refused by require_auth (allowed: password,md5)" in msg
 
 suite "lifecycle: selectScramMechanism":
   test "cbDisable picks SCRAM-SHA-256":
