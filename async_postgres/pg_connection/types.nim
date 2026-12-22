@@ -384,7 +384,8 @@ type
     requireAuth*: set[AuthMethod]
       ## Allowed auth methods; empty = any (libpq ``require_auth`` parity).
       ## Cleartext password and MD5 are allowed by default; set this (e.g. to
-      ## ``{amScramSha256}``) to reject them.
+      ## ``{amScramSha256}``) to reject them. A DSN can also name what to
+      ## refuse, as in ``require_auth=!password,!md5``.
     applicationName*: string
     connectTimeout*: Duration
       ## Timeout per address a host resolves to, dial to ready (libpq

@@ -207,13 +207,29 @@ func permits(allowed: set[AuthMethod], authMethod: AuthMethod): bool =
   allowed.len == 0 or authMethod in allowed or
     (authMethod == amScramSha256Plus and amScramSha256 in allowed)
 
+func dsnName(authMethod: AuthMethod): string =
+  ## libpq `require_auth=` spelling of `authMethod` for error messages.
+  case authMethod
+  of amNone: "none"
+  of amPassword: "password"
+  of amMd5: "md5"
+  of amScramSha256: "scram-sha-256"
+  of amScramSha256Plus: "scram-sha-256-plus"
+
+func dsnList(allowed: set[AuthMethod]): string =
+  ## `allowed` as a `require_auth=` value.
+  for authMethod in allowed:
+    if result.len > 0:
+      result.add(',')
+    result.add(authMethod.dsnName)
+
 proc enforceAuthAllowed(
     authMethod: AuthMethod, allowed: set[AuthMethod], offered: string = ""
 ) {.raises: [PgSecurityError].} =
   if not allowed.permits(authMethod):
     var msg =
-      "server requested auth method '" & $authMethod &
-      "' which is not in require_auth allowlist " & $allowed
+      "server requested auth method '" & authMethod.dsnName &
+      "' refused by require_auth (allowed: " & allowed.dsnList & ")"
     if offered.len > 0:
       msg.add(" (server offered: ")
       msg.add(offered)
@@ -271,8 +287,8 @@ proc advanceAuth(
     if config.channelBinding == cbRequire:
       raise newException(
         PgSecurityError,
-        "channel binding is required, but server requested auth method '" & $authMethod &
-          "'",
+        "channel binding is required, but server requested auth method '" &
+          authMethod.dsnName & "'",
       )
     # A repeat of the same request is answered, as libpq does: PAM sends one
     # per prompt. Switching method, e.g. MD5 to cleartext, is a downgrade.
@@ -362,11 +378,16 @@ proc selectScramMechanism*(
       "server offered SCRAM-SHA-256-PLUS authentication over a non-SSL connection",
     )
   let mechs = filterSaslByRequireAuth(saslMechanisms, allowed)
-  if allowed.len > 0 and mechs.len == 0:
+  # Mechanisms this client lacks are unsupported below, not refused, unless
+  # require_auth rules out SCRAM altogether.
+  if allowed.len > 0 and mechs.len == 0 and (
+    not allowed.permits(amScramSha256Plus) or
+    saslMechanisms.anyIt(saslAuthMethod(it).isSome)
+  ):
     raise newException(
       PgSecurityError,
       "server offered SASL mechanisms " & $saslMechanisms &
-        " but none match require_auth allowlist " & $allowed,
+        ", all refused by require_auth (allowed: " & allowed.dsnList & ")",
     )
   let hasPlus = "SCRAM-SHA-256-PLUS" in mechs
   let hasScram = "SCRAM-SHA-256" in mechs
@@ -398,7 +419,9 @@ proc selectScramMechanism*(
       raise plusOnlyError(saslMechanisms, certMissing)
     else:
       raise newException(
-        PgConnectionError, "server doesn't support SCRAM-SHA-256 or SCRAM-SHA-256-PLUS"
+        PgConnectionError,
+        "server doesn't support SCRAM-SHA-256 or SCRAM-SHA-256-PLUS (offered: " &
+          $saslMechanisms & ")",
       )
   of cbDisable:
     if hasScram:
@@ -406,7 +429,10 @@ proc selectScramMechanism*(
     elif hasPlus:
       raise plusOnlyError(saslMechanisms, "channel binding is disabled")
     else:
-      raise newException(PgConnectionError, "server doesn't support SCRAM-SHA-256")
+      raise newException(
+        PgConnectionError,
+        "server doesn't support SCRAM-SHA-256 (offered: " & $saslMechanisms & ")",
+      )
 
 proc validateSecurityConfig(
     config: ConnConfig, overTcp: bool
@@ -432,7 +458,7 @@ proc validateSecurityConfig(
       raise newException(
         PgConfigError,
         "channel_binding=require needs SCRAM-SHA-256-PLUS, but require_auth " &
-          $config.requireAuth & " does not allow it",
+          config.requireAuth.dsnList & " does not allow it",
       )
   of cbDisable:
     if config.requireAuth == {amScramSha256Plus}:
