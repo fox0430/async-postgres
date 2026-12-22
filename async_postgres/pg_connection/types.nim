@@ -287,6 +287,45 @@ type
       ## Needs ``sslVerifyFull`` and no ``sslRootCert``. Where they are read
       ## from depends on the backend (``async_postgres`` module doc, "Async
       ## Backend"); both read them again on each connection.
+    sslCrlFile*: string
+      ## Path of a PEM file of certificate revocation lists (libpq's
+      ## ``sslcrl``), read again on each connection. With it or ``sslCrlDir``,
+      ## every certificate in the server's chain is checked, so each CA in the
+      ## chain needs a current CRL: a revoked certificate, or a CRL that is
+      ## missing or expired, fails ``connect`` with ``PgSecurityError``.
+      ## Applies only where a CA is checked (see ``sslRootCert``; a connection
+      ## that negotiates TLS without one says on stderr that it is unused), and
+      ## also with ``sslRootCertSystem``, where libpq ignores it. A file with no
+      ## readable CRL is a ``PgSecurityError`` too, where libpq skips the
+      ## check: the next connection reads it again, but replace the file by
+      ## renaming a new one over it, so none meets a half-written one. On
+      ## Windows the rename may fail while a connection reads the file: retry it.
+      ## One damaged CRL fails the whole file, as does a PKCS#7 block, whose
+      ## CRLs would not be read. Only full CRLs count: revocations in a delta
+      ## CRL are not applied, as in libpq. Reading the file blocks the event
+      ## loop, noticeably for a CRL of many megabytes.
+      ## A relative path is resolved on each connection, so make it absolute
+      ## if the process changes directory. ``parseDsn`` may set this to the
+      ## default ``root.crl``: clear it when changing ``sslRootCertSystem`` or
+      ## ``sslCrlDir`` afterwards, if that file should no longer apply.
+      ## ``parseDsn`` uses ``root.crl`` only if it also has a CA: when setting
+      ## ``sslRootCert`` afterwards, set this too, or revocation goes unchecked.
+      ## Certificates in it are not trusted. chronos cannot check revocation:
+      ## there either field is a ``PgConfigError`` where it would apply.
+    sslCrlDir*: string
+      ## Path of one directory (not a list, as OpenSSL takes) of CRLs
+      ## under OpenSSL's hashed names (``openssl rehash``), libpq's
+      ## ``sslcrldir``; may be combined with ``sslCrlFile``.
+      ## Every CRL in it is read on each connection, blocking the event loop,
+      ## where OpenSSL reads only those of the server's chain: use a directory
+      ## of just the CAs needed. Each open connection also keeps its own
+      ## parsed copy in memory, as with ``sslCrlFile``. A directory without a
+      ## CRL, or with one that cannot be read, is a ``PgSecurityError``.
+      ## A connection made while the directory is being updated may miss a CRL:
+      ## prepare a new directory and switch a symlink to it instead, keeping
+      ## the old one until connections being made have finished reading it.
+      ## Not on Windows, where the link is followed anew for each file and a
+      ## switch may mix the two directories.
     sslCert*: string
       ## PEM-encoded client certificate (and any intermediates) for mutual TLS.
       ## Must be paired with ``sslKey``; ``sslMode`` must also be ``sslPrefer``
@@ -1193,6 +1232,18 @@ proc checkSslMinProtocolSupported*(config: ConnConfig) {.raises: [PgConfigError]
         PgConfigError,
         "ssl_min_protocol_version " & $min &
           " is not supported by the chronos backend (TLS 1.2 only)",
+      )
+
+proc checkSslCrlSupported*(config: ConnConfig) {.raises: [PgConfigError].} =
+  ## Reject a CRL this backend cannot check, for TLS about to be negotiated
+  ## (see ``tlsFirst``).
+  when hasChronos:
+    if config.verifiesServerCert and
+        (config.sslCrlFile.len > 0 or config.sslCrlDir.len > 0):
+      raise newException(
+        PgConfigError,
+        (if config.sslCrlFile.len > 0: "sslcrl" else: "sslcrldir") &
+          " is not supported by the chronos backend (BearSSL cannot check revocation)",
       )
 
 func displayHost*(entry: HostEntry): string {.inline.} =

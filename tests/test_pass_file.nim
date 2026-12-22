@@ -75,7 +75,7 @@ suite "configuration file reading":
       writeFile(path, content)
       var f = open(path)
       try:
-        check readCapped(f, 0) == content
+        check readCapped(f, 0, MaxConfFileBytes) == content
       finally:
         f.close()
 

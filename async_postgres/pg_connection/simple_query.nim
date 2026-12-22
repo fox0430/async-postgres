@@ -287,11 +287,16 @@ proc cancelWithin(conn: PgConnection, timeout: Duration) {.async.} =
   var config = conn.config
   # Not the user's connection: its teardown errors are not theirs to trace.
   config.tracer = nil
-  if overTls and config.sslMode in {sslAllow, sslPrefer}:
-    # The session got TLS from this server: an 'N' now is no reason to send
-    # the key in the clear. Nor does require check a CA the session did not.
-    config.sslMode = sslRequire
-    config.sslRootCert = ""
+  if overTls:
+    if config.sslMode in {sslAllow, sslPrefer}:
+      # The session got TLS from this server: an 'N' now is no reason to send
+      # the key in the clear. Nor does require check a CA the session did not.
+      config.sslMode = sslRequire
+      config.sslRootCert = ""
+    if not config.verifiesServerCert:
+      # Unused without a CA: left set, every cancel would print the notice again.
+      config.sslCrlFile = ""
+      config.sslCrlDir = ""
   let side = newPgConnection(conn.host, conn.port, config)
   let abandoned = new(bool)
   try:
@@ -318,13 +323,17 @@ proc cancel*(conn: PgConnection): Future[void] =
   ## Raises ``PgTimeoutError`` if the whole exchange takes longer than
   ## ``connectTimeout`` or 10 seconds, whichever is longer, and
   ## ``PgConnectionError`` if the server sent no ``BackendKeyData`` or the
-  ## key is not 4 to 256 bytes.
+  ## key is not 4 to 256 bytes. The TLS connection reads ``sslCrlFile`` and
+  ## ``sslCrlDir`` again: if they have become unreadable or expired, or now
+  ## revoke the server's certificate, that is a ``PgSecurityError`` and no
+  ## request is sent.
   # A link that needs a long `connectTimeout` needs it for the cancel's dial
   # and handshake too.
   conn.cancelWithin(max(milliseconds(cancelTimeoutMs), conn.config.connectTimeout))
 
 proc cancelNoWait*(conn: PgConnection) =
   ## Schedule a best-effort CancelRequest without waiting. For use in timeout handlers.
+  ## Whatever fails it (see ``cancel``) is not reported.
   proc doCancel() {.async.} =
     try:
       await conn.cancel()

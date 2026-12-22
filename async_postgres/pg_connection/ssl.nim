@@ -67,12 +67,29 @@ when hasChronos:
   import std/[algorithm, os, ssl_certs]
 elif hasAsyncDispatch:
   when defined(ssl):
-    import std/[asyncnet, dynlib, openssl, tempfiles, os]
+    import std/[asyncnet, base64, dynlib, openssl, tempfiles, os]
     from ../pg_pkcs8 import EncryptedKeyMsg, WrongPassphraseMsg
+    import conf_files
+    when defined(posix):
+      from std/posix import DIR, Dirent, closedir, errno, opendir, readdir
 
 when hasTls:
   const PgAlpnProtocol = "postgresql"
     ## ALPN protocol name required for `sslnegotiation=direct` (PostgreSQL 17+).
+
+  proc isHashedName(name, infix: string): bool =
+    ## OpenSSL's name for a file in a hashed directory: 8 hex digits, ``infix``
+    ## (``.`` for a certificate, ``.r`` for a CRL) and a number.
+    let digits = 8 + infix.len
+    if name.len <= digits or not name.continuesWith(infix, 8):
+      return false
+    for i in 0 ..< 8:
+      if name[i] notin {'0' .. '9', 'a' .. 'f'}:
+        return false
+    for i in digits ..< name.len:
+      if name[i] notin Digits:
+        return false
+    true
 
 when hasAsyncDispatch and defined(ssl):
   const PgAlpnWire = char(PgAlpnProtocol.len) & PgAlpnProtocol
@@ -189,6 +206,17 @@ when hasAsyncDispatch and defined(ssl):
       proc(ctx: SslCtx): cint {.cdecl, gcsafe, raises: [].}
     SslGetPeerCertificateFn = proc(ssl: SslPtr): PX509 {.cdecl, gcsafe, raises: [].}
     X509FreeFn = proc(cert: PX509) {.cdecl, gcsafe, raises: [].}
+    # std/openssl before Nim 2.2.14 has no PX509_STORE on Windows.
+    SslCtxGetCertStoreFn = proc(ctx: SslCtx): SslPtr {.cdecl, gcsafe, raises: [].}
+    X509StoreSetFlagsFn =
+      proc(store: SslPtr, flags: culong): cint {.cdecl, gcsafe, raises: [].}
+    X509StoreAddCrlFn =
+      proc(store: SslPtr, crl: pointer): cint {.cdecl, gcsafe, raises: [].}
+    PemReadBioX509CrlFn = proc(
+      bio: BIO, crl: ptr pointer, cb: pem_password_cb, userdata: pointer
+    ): pointer {.cdecl, gcsafe, raises: [].}
+    X509CrlFreeFn = proc(crl: pointer) {.cdecl, gcsafe, raises: [].}
+    X509VerifyErrorStringFn = proc(code: clong): cstring {.cdecl, gcsafe, raises: [].}
 
   # Apple's system libssl/libcrypto omit some of these symbols; an eager
   # `{.dynlib.}` binding would abort the process at startup. Resolve via
@@ -238,6 +266,18 @@ when hasAsyncDispatch and defined(ssl):
       sslDynlib, "SSL_get1_peer_certificate", "SSL_get_peer_certificate"
     ))
     x509Free = cast[X509FreeFn](resolveSym(utilDynlib, "X509_free"))
+    sslCtxGetCertStore =
+      cast[SslCtxGetCertStoreFn](resolveSym(sslDynlib, "SSL_CTX_get_cert_store"))
+    x509StoreSetFlags =
+      cast[X509StoreSetFlagsFn](resolveSym(utilDynlib, "X509_STORE_set_flags"))
+    x509StoreAddCrl =
+      cast[X509StoreAddCrlFn](resolveSym(utilDynlib, "X509_STORE_add_crl"))
+    pemReadBioX509Crl =
+      cast[PemReadBioX509CrlFn](resolveSym(utilDynlib, "PEM_read_bio_X509_CRL"))
+    x509CrlFree = cast[X509CrlFreeFn](resolveSym(utilDynlib, "X509_CRL_free"))
+    x509VerifyErrorString = cast[X509VerifyErrorStringFn](resolveSym(
+      utilDynlib, "X509_verify_cert_error_string"
+    ))
 
   type PemPassphrase = object ## Userdata of `givePemPassphrase`.
     text: cstring ## Borrowed from the config, not copied.
@@ -314,6 +354,393 @@ when hasAsyncDispatch and defined(ssl):
           "Failed to load client private key" & reason,
       )
 
+  proc verifyErrorText(code: int): string =
+    ## Text for a certificate verification result, "" if libcrypto lacks it.
+    if x509VerifyErrorString != nil:
+      result = ": " & $x509VerifyErrorString(clong(code))
+
+  func isOtherPemLabel(label: string): bool =
+    ## Whether `label` names a PEM block that holds no CRL. Exact, or a
+    ## mislabelled CRL ("CERTIFICATE REVOCATION LIST") would go unnoticed.
+    ## Not PKCS#7 or CMS: `openssl crl2pkcs7` puts CRLs in one.
+    label in [
+      "CERTIFICATE", "X509 CERTIFICATE", "TRUSTED CERTIFICATE", "CERTIFICATE REQUEST",
+      "NEW CERTIFICATE REQUEST", "PRIVATE KEY", "PUBLIC KEY", "ATTRIBUTE CERTIFICATE",
+      "SSH SIGNATURE",
+    ] or label.startsWith("PGP ") or label.endsWith(" PRIVATE KEY") or
+      label.endsWith(" PUBLIC KEY") or label.endsWith(" PARAMETERS")
+
+  func namesCrl(line, word: string): bool =
+    ## Whether `line` has the whole `word` right before a CRL's label, even a
+    ## wrong one, in any case and whatever surrounds it: a quote prefix,
+    ## typographic dashes.
+    const Labels = ["x509 crl", "crl", "certificate revocation list"]
+    let text = line.toLowerAscii
+    let word = word.toLowerAscii
+    var at = text.find(word)
+    while at >= 0:
+      let whole = at == 0 or text[at - 1] notin Letters + Digits
+      at += word.len
+      var label = at
+      while label < text.len and text[label] in {' ', '\t', '-'}:
+        inc label
+      if whole:
+        for name in Labels:
+          if text.continuesWith(name, label):
+            return true
+      at = text.find(word, at)
+
+  func isDashedMarker(line, word: string): bool =
+    ## Whether `line` starts with dashes and the `word` (BEGIN or END), and
+    ## does not mark a PEM block of another kind.
+    const Dashes = "-----"
+    if "--" notin line:
+      return false
+    let text = line.strip(chars = {'-', ' '})
+    if not text.startsWith(word):
+      return false
+    let label = text[word.len .. ^1]
+    # Prose has a space after its dashes: "--- END OF FILE ---".
+    if not line.strip(trailing = false, chars = {'-'}).startsWith(word) or line[0] != '-' or
+        (label.len > 0 and label[0] in IdentChars):
+      return false
+    not (
+      line.startsWith(Dashes & word & " ") and line.endsWith(Dashes) and
+      isOtherPemLabel(label.strip())
+    )
+
+  func quoteMarker(line, word: string): string =
+    ## The BEGIN or END line `line` for an error message, up to its closing
+    ## dashes or the first run too long for a word: the rest may be the body of
+    ## a private key.
+    const MaxWord = 20
+    let label = max(line.toLowerAscii.find(word.toLowerAscii), 0)
+    var stop, wordStart = 0
+    while stop < line.len and not (stop >= label and line.continuesWith("--", stop)):
+      if line[stop] in {' ', '\t', '-'}:
+        wordStart = stop + 1
+      elif stop - wordStart >= MaxWord:
+        stop = wordStart
+        break
+      inc stop
+    while stop < line.len and line[stop] == '-':
+      inc stop
+    "unrecognised line " & escape(line[0 ..< min(stop, 80)])
+
+  func isPemBody(line: openArray[char]): bool =
+    ## Whether `line` looks like a full line of a PEM body: too long for a
+    ## word or a base64 SHA-256, and neither a hex digest nor a separator. A
+    ## longer base64 digest looks the same.
+    if line.len < 48:
+      return false
+    var upper, lower, digit = false
+    for c in line:
+      case c
+      of 'A' .. 'Z':
+        upper = true
+      of 'a' .. 'z':
+        lower = true
+      of '0' .. '9':
+        digit = true
+      of '+', '/', '=':
+        discard
+      else:
+        return false
+    upper and lower and digit
+
+  func derBase64Len(head: string): int =
+    ## Length in base64 of the DER sequence whose first 8 characters are
+    ## `head`; `int.high` if it is none or too short for a CRL, which OpenSSL
+    ## refuses by itself.
+    result = int.high
+    let der =
+      try:
+        decode(head)
+      except ValueError:
+        return
+    if der.len < 6 or der[0] != '\x30':
+      return
+    # Any CRL has 128 bytes or more, so its length is in the long form. Text
+    # that happens to decode to a sequence is mostly in the short one.
+    let octets = der[1].ord - 0x80
+    if octets notin 1 .. 4:
+      return
+    var size = 0'i64
+    for i in 0 ..< octets:
+      size = size shl 8 or int64(der[2 + i].ord)
+    let chars = (size + octets + 4) div 3 * 4
+    if chars < int.high:
+      result = int(chars)
+
+  func startsCrlBody(line: string): bool =
+    ## Whether `line`, below one that names a CRL, starts its body, possibly
+    ## behind a quote prefix. A base64 digest hardly ever does.
+    let text = line[line.rfind({' ', '\t', '>'}) + 1 .. ^1]
+    text.len >= 16 and derBase64Len(text[0 ..< 8]) < int.high
+
+  func countCrls(pem: string): tuple[count: int, odd: string] =
+    ## How many CRLs `pem` should hold, and what is wrong with the first line
+    ## that is not as it should be. Body lines are not quoted, as the file may
+    ## be a private key set by mistake. Damaged BEGIN and END lines count too,
+    ## as does a CRL that has lost both: OpenSSL skips it, or drops it as
+    ## trailing data of the CRL before it.
+    const Header = "-----BEGIN X509 CRL-----"
+    const Footer = "-----END X509 CRL-----"
+    type Place = enum
+      outside
+      announced ## Below a line that names a CRL but may be a comment.
+      inCrl
+      inOther ## In a PEM block of another kind.
+
+    var begins, ends = 0
+    var place = outside
+    # Of the current CRL: its first 8 characters, and its length in base64 so
+    # far and by its DER header.
+    var head = ""
+    var got, need = 0
+    var announcement = "" # the line that led to `announced`, quoted
+    var last = 0 .. -1
+    var pos = 0
+    var lineNo = 0
+    while pos < pem.len:
+      let start = pos
+      if start == 0 or pem[start - 1] == '\n':
+        inc lineNo
+      var first = pos
+      var candidate = false
+      while pos < pem.len and pem[pos] notin Newlines:
+        # Base64 has none, so its lines, nearly all of them, are not copied.
+        if pem[pos] in {'-', ' ', '\t'}:
+          candidate = true
+        inc pos
+      var final = pos - 1
+      inc pos
+      while first <= final and pem[first] in Whitespace:
+        inc first
+      while final >= first and pem[final] in Whitespace:
+        dec final
+      if first > final:
+        continue
+      last = first .. final
+      if candidate:
+        let line = pem[last]
+        let isBegin = isDashedMarker(line, "BEGIN")
+        if isBegin or isDashedMarker(line, "END"):
+          if isBegin:
+            inc begins
+            place = inCrl
+            head.setLen(0)
+            got = 0
+            need = int.high
+          else:
+            inc ends
+            place = outside
+          # OpenSSL wants the dashes at the very start of the line.
+          if result.odd.len == 0 and
+              (first != start or (line != Header and line != Footer)):
+            result.odd =
+              quoteMarker(pem[start .. final], if isBegin: "BEGIN" else: "END")
+          continue
+        if line.startsWith("-----BEGIN "):
+          place = inOther
+          continue
+        if line.startsWith("-----END "):
+          place = outside
+          continue
+        if namesCrl(line, "BEGIN"):
+          place = announced
+          announcement = quoteMarker(line, "BEGIN")
+          continue
+        if namesCrl(line, "END"):
+          if place == inCrl and result.odd.len == 0:
+            result.odd = quoteMarker(line, "END")
+          place = outside
+          continue
+      case place
+      of inOther:
+        discard
+      of announced:
+        if startsCrlBody(pem[last]):
+          inc begins
+          place = inCrl
+          need = int.high # a quote prefix would be counted too
+          head = pem[first ..< first + 8]
+          if result.odd.len == 0:
+            result.odd = announcement
+      of outside:
+        # A base64 SHA-384 or SHA-512 hardly ever starts a DER sequence.
+        if isPemBody(pem.toOpenArray(first, final)) and
+            derBase64Len(pem[first ..< first + 8]) < int.high:
+          inc begins
+          place = inCrl
+          head = pem[first ..< first + 8]
+          got = last.len
+          need = derBase64Len(head)
+          if result.odd.len == 0:
+            result.odd = "unexpected base64 on line " & $lineNo
+      of inCrl:
+        # OpenSSL skips blanks inside a line.
+        for i in last:
+          if pem[i] notin Whitespace:
+            inc got
+            if head.len < 8:
+              head.add pem[i]
+              if head.len == 8:
+                need = derBase64Len(head)
+        if got > need:
+          inc begins
+          need = int.high
+          if result.odd.len == 0:
+            result.odd = "unexpected base64 on line " & $lineNo
+    # Cut off inside the last BEGIN line, before the word itself is whole.
+    # Dashes alone are a separator if their line is complete.
+    if last.len in 1 .. Header.len:
+      let tail = pem[last]
+      if "BEGIN" notin tail and Header.startsWith(tail) and
+          ('B' in tail or pem[^1] notin Newlines):
+        inc begins
+    result.count = max(begins, ends)
+
+  proc loadCrlFile(store: SslPtr, path: string): string {.raises: [].} =
+    ## Add every CRL in `path` to `store`. Returns why that failed, "" on
+    ## success. Not `X509_load_crl_file`: it takes a damaged BEGIN line for the
+    ## end of the file, and before OpenSSL 1.1.0 fails on a CRL added twice.
+    const CertAlreadyInHashTable = culong(101) # X509_R_CERT_ALREADY_IN_HASH_TABLE
+    const MaxCrlFileBytes = 64 * 1024 * 1024 # a large CA's CRL runs to megabytes
+    var pem = ""
+    let fault = readConfFile(path, pem, maxBytes = MaxCrlFileBytes)
+    if fault != cffNone:
+      let osError = osLastError()
+      # Windows cannot open a directory at all.
+      if dirExists(path):
+        return ": is a directory (sslcrldir takes one)"
+      return
+        case fault
+        of cffNotRegular:
+          ": not a regular file"
+        of cffTooLarge:
+          ": exceeds the size limit (" & $MaxCrlFileBytes & " bytes)"
+        of cffOpen:
+          ": " & osErrorMsg(osError)
+        else:
+          ": read failed"
+    let (expected, odd) = countCrls(pem)
+    if expected == 0:
+      # A DER SEQUENCE of 128 bytes or more, as any CRL is.
+      if pem.len > 1 and pem[0] == '\x30' and pem[1] >= '\x80':
+        return
+          ": not PEM but apparently DER; convert it with \"openssl crl -inform DER\""
+      return ": no PEM CRL found"
+    ErrClearError()
+    defer:
+      ErrClearError()
+    let bio = BIO_new_mem_buf(pem.cstring, cint(pem.len))
+    if bio == nil:
+      return ": could not allocate a buffer" & lastSslErrorText()
+    defer:
+      discard BIO_free(bio)
+    var loaded = 0
+    while true:
+      # The empty passphrase keeps OpenSSL from prompting on the TTY.
+      let crl = pemReadBioX509Crl(bio, nil, nil, cstring"")
+      if crl == nil:
+        break
+      let added = x509StoreAddCrl(store, crl) == 1 # takes its own reference
+      x509CrlFree(crl)
+      if not added and (ERR_peek_last_error() and 0xfff) != CertAlreadyInHashTable:
+        return ": could not add a CRL" & lastSslErrorText()
+      ErrClearError()
+      inc loaded
+    if loaded < expected:
+      result =
+        ": only " & $loaded & " of " & $expected & " CRLs could be read" &
+        sslErrorText(ERR_get_error())
+      if odd.len > 0:
+        result.add "; " & odd
+
+  proc hashedCrlPaths(dir: string): seq[string] {.raises: [OSError].} =
+    ## The CRLs in `dir` by their hashed names.
+    when defined(posix):
+      # Resolved once: a symlink switched before the files are opened would pair
+      # this directory's names with another's files.
+      let dir = expandFilename(dir)
+      # Not `walkDir`, which takes a failed readdir for the end of the directory.
+      let d = opendir(dir.cstring)
+      if d == nil:
+        raiseOSError(osLastError())
+      defer:
+        discard closedir(d)
+      while true:
+        errno = 0
+        let entry = readdir(d)
+        if entry == nil:
+          let code = osLastError()
+          if code != OSErrorCode(0):
+            raiseOSError(code)
+          break
+        let name = $cast[cstring](addr entry.d_name)
+        if isHashedName(name, ".r") and not dirExists(dir / name):
+          result.add dir / name
+    else:
+      for kind, path in walkDir(dir, checkDir = true):
+        if kind in {pcFile, pcLinkToFile} and isHashedName(path.extractFilename, ".r"):
+          result.add path
+
+  proc requireCrlFunctions() {.raises: [PgConfigError].} =
+    if sslCtxGetCertStore == nil or x509StoreSetFlags == nil or x509StoreAddCrl == nil or
+        pemReadBioX509Crl == nil or x509CrlFree == nil:
+      raise newException(
+        PgConfigError, "libssl/libcrypto lacks the functions to load a CRL"
+      )
+
+  proc loadCrls(
+      ctx: SslCtx, file, dir: string
+  ) {.raises: [PgConfigError, PgSecurityError].} =
+    ## Check the server's whole chain against the CRLs in `file` and `dir`.
+    ## Not `X509_STORE_load_locations`, as libpq: that also trusts any
+    ## certificate found there. A CRL that cannot be read is no
+    ## `PgConfigError`: it may be mid-replacement, and a pool never dials again
+    ## after one.
+    const CrlCheckAll = culong(0x4 or 0x8)
+      # X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL
+    requireCrlFunctions()
+    let store = sslCtxGetCertStore(ctx)
+    ErrClearError()
+    if x509StoreSetFlags(store, CrlCheckAll) != 1:
+      raise newException(PgConfigError, formatSslError("could not enable CRL checking"))
+    if file.len > 0:
+      let fault = loadCrlFile(store, file)
+      if fault.len > 0:
+        raise newException(
+          PgSecurityError, "could not read sslcrl file \"" & file & "\"" & fault
+        )
+    if dir.len > 0:
+      let paths =
+        try:
+          hashedCrlPaths(dir)
+        except OSError as e:
+          # Not `e.msg`, which may repeat the path on a second line.
+          raise newException(
+            PgSecurityError,
+            "could not read sslcrldir \"" & dir & "\": " &
+              osErrorMsg(OSErrorCode(e.errorCode)),
+            e,
+          )
+      if paths.len == 0:
+        raise newException(
+          PgSecurityError,
+          "no CRL under a hashed name (openssl rehash) in sslcrldir \"" & dir & "\"",
+        )
+      for path in paths:
+        # Never skipped: an older CRL of the same CA, from another file or from
+        # before the break in this one, would hide its revocations.
+        let fault = loadCrlFile(store, path)
+        if fault.len > 0:
+          raise newException(
+            PgSecurityError,
+            "could not read a CRL in sslcrldir: \"" & path & "\"" & fault,
+          )
+
   proc driveTlsHandshake(socket: AsyncSocket, verifyingPeer, direct: bool) {.async.} =
     ## Drive deferred handshake to completion via BIO shuttling.
     ## ``verifyingPeer``: the context checks the server's certificate;
@@ -349,8 +776,14 @@ when hasAsyncDispatch and defined(ssl):
         else:
           let msg =
             "TLS handshake failed (SSL_get_error=" & $err & ")" & sslErrorText(errCode)
-          if verifyingPeer and SSL_get_verify_result(ssl) != X509_V_OK:
-            newException(PgSecurityError, msg)
+          let verifyResult =
+            if verifyingPeer:
+              SSL_get_verify_result(ssl)
+            else:
+              X509_V_OK
+          if verifyResult != X509_V_OK:
+            # The queue only says "certificate verify failed".
+            newException(PgSecurityError, msg & verifyErrorText(verifyResult))
           elif err == SSL_ERROR_ZERO_RETURN:
             # The peer's close_notify: a server going down, not refusing.
             newException(PgUnavailableError, msg)
@@ -533,6 +966,14 @@ proc checkTlsVersionBoundsSupported*(config: ConnConfig) {.raises: [PgConfigErro
     finally:
       SSL_CTX_free(ctx)
 
+proc checkCrlFunctionsPresent*(config: ConnConfig) {.raises: [PgConfigError].} =
+  ## Fail before any dial on a CRL the loaded libcrypto cannot read. The caller
+  ## checks ``tlsFirst``.
+  when hasAsyncDispatch and defined(ssl):
+    if config.verifiesServerCert and
+        (config.sslCrlFile.len > 0 or config.sslCrlDir.len > 0):
+      requireCrlFunctions()
+
 proc validateDirectSslCompatible*(config: ConnConfig) {.raises: [PgConfigError].} =
   ## Reject ``sslnegotiation=direct`` with weak ``sslmode``.
   if config.sslNegotiation == sslnDirect and
@@ -560,23 +1001,10 @@ when hasTls:
       )
 
 when hasChronos:
-  proc isHashedCertName(name: string): bool =
-    ## OpenSSL's name for a certificate in a hashed directory (8 hex digits,
-    ## '.', a number), so no CRL (``.rN``) or bundle beside them is read.
-    if name.len < 10 or name[8] != '.':
-      return false
-    for i in 0 ..< 8:
-      if name[i] notin {'0' .. '9', 'a' .. 'f'}:
-        return false
-    for i in 9 ..< name.len:
-      if name[i] notin Digits:
-        return false
-    true
-
   proc readHashedDir(dir: string, pem: var string) {.raises: [OSError].} =
     var paths: seq[string]
     for kind, path in walkDir(dir):
-      if kind in {pcFile, pcLinkToFile} and isHashedCertName(path.extractFilename):
+      if kind in {pcFile, pcLinkToFile} and isHashedName(path.extractFilename, "."):
         paths.add path
     paths.sort()
     for path in paths:
@@ -648,6 +1076,10 @@ proc sniName*(sslHost: string, sslSni: bool): string =
 when hasTls:
   proc establishTls(conn: PgConnection, config: ConnConfig, sslHost: string) {.async.} =
     ## TLS handshake and reader/writer wiring. ``config`` is TLS source of truth.
+
+    if not config.verifiesServerCert and
+        (config.sslCrlFile.len > 0 or config.sslCrlDir.len > 0):
+      warnStderr "pg_connection: sslcrl/sslcrldir is NOT checked: no CA verifies the server certificate"
 
     when hasChronos:
       let direct = config.sslNegotiation == sslnDirect
@@ -897,6 +1329,11 @@ when hasTls:
           removeTempPem(p)
         tmpPaths.setLen(0)
 
+        # After the removal: a slow CRL read must not keep the key on disk.
+        if config.verifiesServerCert and
+            (config.sslCrlFile.len > 0 or config.sslCrlDir.len > 0):
+          loadCrls(ctx.context, config.sslCrlFile, config.sslCrlDir)
+
         # Advertise ALPN unconditionally (libpq 17 parity). The missing-symbol
         # path is only fatal for direct mode; traditional mode degrades to no-ALPN.
         if sslCtxSetAlpnProtos != nil:
@@ -990,10 +1427,10 @@ proc negotiateSSL*(conn: PgConnection, config: ConnConfig, sslHost: string) {.as
   ## Negotiate TLS (SSLRequest or Direct). ``sslHost`` is cert verification name.
   ## Only ``prefer`` falls back to plaintext on 'N'; without TLS in this build,
   ## ``prefer`` and ``allow`` return at once (a notice only if a client
-  ## certificate or a TLS version bound is configured).
+  ## certificate, a TLS version bound or a CRL is configured).
   ## Downgrade and fallback notices (plaintext fallback, dropped client
-  ## certificate) go to stderr only; no tracer event is emitted (full list in
-  ## the ``async_postgres`` module doc).
+  ## certificate, unused CRL) go to stderr only; no tracer event is emitted (full
+  ## list in the ``async_postgres`` module doc).
   ## Raises ``PgConfigError`` on an invalid config, ``PgProtocolError`` on a
   ## reply the server must not send, ``PgSecurityError`` on a security refusal
   ## (data trailing 'S' included), and ``PgConnectionError`` otherwise.
@@ -1009,12 +1446,15 @@ proc negotiateSSL*(conn: PgConnection, config: ConnConfig, sslHost: string) {.as
   # TLS is negotiated here, whatever `config.hosts` lists or the sslmode.
   checkSslVersionOrder(config)
   checkSslMinProtocolSupported(config)
+  checkSslCrlSupported(config)
   when not hasTls:
     # Only prefer and allow get here: plaintext without an SSLRequest.
     if config.explicitClientCert:
       warnStderr "pg_connection: client certificate will NOT be sent: this build has no TLS (compile with -d:ssl)"
     if config.sslMinProtocolVersion.isSome or config.sslMaxProtocolVersion.isSome:
       warnStderr "pg_connection: the TLS version bounds have no effect, connecting in plaintext: this build has no TLS (compile with -d:ssl)"
+    if config.sslCrlFile.len > 0 or config.sslCrlDir.len > 0:
+      warnStderr "pg_connection: sslcrl/sslcrldir is NOT checked, connecting in plaintext: this build has no TLS (compile with -d:ssl)"
     return
   else:
     validateVerifyFullHost(config, sslHost)
