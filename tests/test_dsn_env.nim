@@ -229,9 +229,7 @@ suite "parseDsn: environment variables":
 
   test "a libpq keyword asking for an unapplied check is rejected":
     for (name, val) in [
-      ("PGREQUIREPEER", "postgres"),
-      ("PGSSLMAXPROTOCOLVERSION", "TLSv1.1"),
-      ("PGGSSENCMODE", "require"),
+      ("PGSSLMAXPROTOCOLVERSION", "TLSv1.1"), ("PGGSSENCMODE", "require")
     ]:
       let msg = parseError("", fakeEnv({name: val}))
       check msg.startsWith(name & ": ")
@@ -768,7 +766,7 @@ search_path=app
         ("[a]\n\nservice=b\n", "nested service specifications not supported"),
         ("[a]\nldap://h/x?y\n", "LDAP lookup is not supported"),
         ("[a]\nport=nope\n", "service file \"" & file & "\", line 2: "),
-        ("[a]\nrequirepeer=x\n", "requirepeer is not supported"),
+        ("[a]\ngssencmode=require\n", "gssencmode is not supported"),
         ("[a]\ntcp_user_timeout=x\n", "invalid tcp_user_timeout value"),
         ("[a]\nmax_protocol_version=2.0\n", "invalid max_protocol_version value"),
       ]:
@@ -855,12 +853,18 @@ suite "parseDsn: libpq keywords this client lacks, in the string":
       check cfg.extraParams.len == 0
 
   test "one asking for a check this client would not make is rejected":
-    for (dsn, key) in [
-      ("host=h requirepeer=postgres", "requirepeer"),
-      ("host=h gssencmode=require", "gssencmode"),
-    ]:
-      let msg = parseError(dsn, DsnEnv())
-      check msg == key & " is not supported by this client"
+    check parseError("host=h gssencmode=require", DsnEnv()) ==
+      "gssencmode is not supported by this client"
+
+  test "requirepeer sets requirePeer, an empty one outranking the variable":
+    let env = fakeEnv({"PGREQUIREPEER": "postgres"})
+    check parseDsnWith("host=/run/pg", env).requirePeer == "postgres"
+    check parseDsnWith("host=/run/pg requirepeer=pg", env).requirePeer == "pg"
+    check parseDsnWith("host=/run/pg requirepeer=", env).requirePeer == ""
+    let uri = parseDsn("postgresql:///db?host=/run/pg&requirepeer=pg", false)
+    check uri.requirePeer == "pg"
+    check uri.extraParams.len == 0
+    check initConnConfig(requirePeer = "pg").requirePeer == "pg"
 
   test "sslcertmode=require sets sslCertRequired, the last value winning":
     check parseDsn("postgresql://h/db?sslcertmode=require", false).sslCertRequired
@@ -987,8 +991,6 @@ suite "parseDsn: libpq keywords this client lacks, in the string":
     let dup =
       parseDsn("host=h gssencmode=require gssencmode=disable", environment = false)
     check dup.extraParams.len == 0
-    check parseDsn("host=h requirepeer=x requirepeer=", environment = false).extraParams.len ==
-      0
     # So does any other key: an earlier invalid value is never read.
     check parseDsn("host=h sslmode=bogus sslmode=require", environment = false).sslMode ==
       sslRequire
@@ -999,8 +1001,8 @@ suite "parseDsn: libpq keywords this client lacks, in the string":
       environment = false,
     ).extraParams.len == 0
     # The last one can still reject.
-    check parseError("host=h requirepeer= requirepeer=x", DsnEnv()) ==
-      "requirepeer is not supported by this client"
+    check parseError("host=h gssencmode=disable gssencmode=require", DsnEnv()) ==
+      "gssencmode is not supported by this client"
     # The last sslcertmode decides whether a variable's certificate is read.
     withTempDir:
       let cert = dir / "c.pem"

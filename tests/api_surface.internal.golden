@@ -117,6 +117,7 @@ async_postgres/pg_connection/buffer_io.nim	IdleProbe.ipDead
 async_postgres/pg_connection/buffer_io.nim	IdleProbe.ipQuiet
 async_postgres/pg_connection/buffer_io.nim	RecvWatch
 async_postgres/pg_connection/buffer_io.nim	cancel
+async_postgres/pg_connection/buffer_io.nim	checkPeer
 async_postgres/pg_connection/buffer_io.nim	closeTransport
 async_postgres/pg_connection/buffer_io.nim	configureDialed
 async_postgres/pg_connection/buffer_io.nim	configureKeepalive
@@ -170,6 +171,7 @@ async_postgres/pg_connection/conf_files.nim	confFileStats
 async_postgres/pg_connection/conf_files.nim	findPassword
 async_postgres/pg_connection/conf_files.nim	lookupPassFile
 async_postgres/pg_connection/conf_files.nim	osUserInfo
+async_postgres/pg_connection/conf_files.nim	osUserInfo#2
 async_postgres/pg_connection/conf_files.nim	parseServiceSection
 async_postgres/pg_connection/conf_files.nim	readConfFile
 async_postgres/pg_connection/conf_files.nim	wipe

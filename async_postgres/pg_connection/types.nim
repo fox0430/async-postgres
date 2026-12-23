@@ -392,6 +392,16 @@ type
       ## ``sslMinProtocolVersion``. No effect without ``-d:ssl``, as for the
       ## minimum. chronos never goes above TLS 1.2 whatever
       ## this says.
+    requirePeer*: string
+      ## OS user the server must run as on a Unix socket (libpq's
+      ## ``requirepeer``; empty = any). Another user, or one that cannot be
+      ## determined, fails that host with ``PgSecurityError`` before anything
+      ## is sent; a user database that cannot be read fails it with
+      ## ``PgUnavailableError``. ``cancel`` checks it too. Ignored for a TCP
+      ## host, as in libpq.
+      ## The name lookup blocks the event loop, and ``connectTimeout`` cannot
+      ## interrupt it, so a slow user database (LDAP, sssd) stalls every
+      ## connection.
     channelBinding*: ChannelBindingMode
       ## SCRAM channel binding policy (default cbPrefer). `cbRequire` fails the
       ## connection if SCRAM-SHA-256-PLUS cannot actually be used (libpq parity).
