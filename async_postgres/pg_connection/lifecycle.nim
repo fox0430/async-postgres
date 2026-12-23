@@ -737,6 +737,7 @@ proc connectToHostImpl(
 
   var scramState: ScramState
   try:
+    checkPeer(dialed, config)
     # SSL negotiation (before StartupMessage). Unix sockets skip it (libpq 17
     # parity: sslnegotiation is ignored for AF_UNIX), and allow's plaintext leg
     # (allowLeg) too. Certificate verification must use the host *name*, never

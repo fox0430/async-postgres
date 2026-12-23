@@ -259,6 +259,8 @@ proc cancelRound(
     # Only on asyncdispatch, whose `wait` cannot stop a dial that lands late.
     if abandoned[]:
       return
+    # The socket may have changed hands; the key is as secret as the password.
+    checkPeer(dialed, side.config)
     if overTls:
       await side.negotiateSSL(side.config, sslHost)
     await side.sendCancelRequest(msg)
@@ -327,7 +329,8 @@ proc cancel*(conn: PgConnection): Future[void] =
   ## ``sslCrlDir`` again: if they have become unreadable or expired, or now
   ## revoke the server's certificate, that is a ``PgSecurityError`` and no
   ## request is sent. So is a server that, under ``sslCertRequired``, no longer
-  ## asks for the client certificate.
+  ## asks for the client certificate, or one that no longer runs as
+  ## ``requirePeer``.
   # A link that needs a long `connectTimeout` needs it for the cancel's dial
   # and handshake too.
   conn.cancelWithin(max(milliseconds(cancelTimeoutMs), conn.config.connectTimeout))

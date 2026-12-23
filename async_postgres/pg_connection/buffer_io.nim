@@ -6,6 +6,7 @@
 ## - Background read watch for COPY IN early-error detection (`RecvWatch`)
 ## - Transport teardown (`closeTransport`)
 ## - TCP keepalive / TCP_NODELAY socket options
+## - The `requirepeer` check (`checkPeer`)
 ## - Host helpers (`unixSocketPath`, `getHosts`) and dialing
 ##   (`resolveTargets`, `dialTargets`, `socketError`, `oneLine`); a name is
 ##   looked up on a thread, one per name and port in flight, as `getaddrinfo`
@@ -17,8 +18,8 @@
 ##
 ## The host helpers and `makeCopy*` templates are re-exported through
 ## `pg_connection.nim`; the message-parsing and send machinery stays here for
-## sibling modules and tests. Depends only on `types.nim` and the
-## protocol/error/backend abstraction modules.
+## sibling modules and tests. Depends only on `types.nim`, `conf_files.nim` and
+## the protocol/error/backend abstraction modules.
 ##
 ## Internal module: not part of the public API. Import the `pg_connection` hub instead.
 
@@ -30,6 +31,8 @@ when defined(posix):
 
 import ../[async_backend, pg_errors, pg_gensym, pg_protocol]
 import types
+when defined(posix):
+  import conf_files
 
 when hasChronos:
   import chronos/streams/tlsstream
@@ -1324,3 +1327,82 @@ proc configureDialed*(dialed: Dialed, config: ConnConfig) =
       configureKeepalive(dialed.stream.posixFd, config)
     elif defined(windows):
       configureTcpNoDelay(dialed.stream.getFd())
+
+when defined(linux):
+  type UCred = object
+    ## The kernel's ``struct ucred``; glibc hides its own. Not std/posix's
+    ## ``Uid`` and ``Gid``: off amd64 those can be 8 bytes.
+    pid: cint
+    uid: cuint
+    gid: cuint
+
+  var SO_PEERCRED {.importc, header: "<sys/socket.h>".}: cint
+elif defined(macosx) or defined(bsd):
+  proc getpeereid(
+    fd: posix.SocketHandle, uid: var Uid, gid: var Gid
+  ): cint {.importc, header: "<unistd.h>".}
+
+when defined(posix):
+  proc raisePeerCredError() {.noreturn.} =
+    raise newException(
+      PgSecurityError,
+      "requirepeer: could not get peer credentials: " & $strerror(errno),
+    )
+
+  proc peerUid(fd: posix.SocketHandle): Uid =
+    ## The user on the other end of the Unix socket ``fd``.
+    when defined(linux):
+      var cred: UCred
+      var len = SockLen(sizeof(cred))
+      if getsockopt(fd, SOL_SOCKET, SO_PEERCRED, addr cred, addr len) != 0:
+        raisePeerCredError()
+      if len != SockLen(sizeof(cred)):
+        raise newException(
+          PgSecurityError,
+          "requirepeer: got " & $len & " bytes of peer credentials, expected " &
+            $sizeof(cred),
+        )
+      # A cast: a large ID is out of range where Uid is a 32-bit int.
+      result = cast[Uid](cred.uid)
+    elif defined(macosx) or defined(bsd):
+      var gid: Gid
+      if getpeereid(fd, result, gid) != 0:
+        raisePeerCredError()
+    else:
+      raise newException(
+        PgSecurityError,
+        "requirepeer: peer credentials are not supported on this platform",
+      )
+
+proc checkPeer*(dialed: Dialed, config: ConnConfig) =
+  ## Refuse a Unix socket whose server does not run as ``requirePeer``. Call it
+  ## before anything is sent. TCP has no peer to check, so passes as in libpq.
+  if config.requirePeer.len == 0:
+    return
+  when defined(posix):
+    when hasChronos:
+      if dialed.target.family != AddressFamily.Unix:
+        return
+      let uid = peerUid(posix.SocketHandle(dialed.stream.fd))
+    elif hasAsyncDispatch:
+      if dialed.target.domain != Domain.AF_UNIX:
+        return
+      let uid = peerUid(dialed.stream.posixFd)
+    let (name, _, err) = osUserInfo(uid)
+    if err != 0:
+      # Not a verdict on the server: EMFILE and the like clear.
+      raise newException(
+        PgUnavailableError,
+        "requirepeer: could not look up the server's user ID " & $uid & ": " &
+          $strerror(err),
+      )
+    if name.len == 0:
+      raise newException(
+        PgSecurityError, "requirepeer: the server's user ID " & $uid & " has no name"
+      )
+    if name != config.requirePeer:
+      raise newException(
+        PgSecurityError,
+        "requirepeer specifies \"" & config.requirePeer & "\", but the server runs as \"" &
+          name & "\"",
+      )

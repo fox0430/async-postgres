@@ -175,7 +175,8 @@ to catch the `sslmode=prefer` plaintext fallback with `conn.sslEnabled`.
 `ConnConfig.sslCert` / `sslKey` describe client certificates (mTLS);
 `sslPassword` (`sslpassword` in a DSN) decrypts a passphrase-protected key.
 `sslCertRequired` (`sslcertmode=require`) refuses a server that does not ask for
-the client certificate.
+the client certificate. On a Unix socket, `requirePeer` (`requirepeer`) refuses
+a server that does not run as that OS user.
 Where the server is verified against a CA, `sslCrlFile` / `sslCrlDir`
 (`sslcrl` / `sslcrldir`, or the default `~/.postgresql/root.crl`) check its
 chain for revoked certificates on asyncdispatch; chronos cannot, and refuses

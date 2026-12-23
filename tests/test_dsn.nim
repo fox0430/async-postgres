@@ -1316,6 +1316,12 @@ suite "parseDsn keyword=value":
     except PgConfigError as e:
       msg = e.msg
     check "Forbidden zero byte in extra parameter name" in msg
+    msg = ""
+    try:
+      discard initConnConfig(host = "/run/pg", requirePeer = "postgres\0")
+    except PgConfigError as e:
+      msg = e.msg
+    check "Forbidden zero byte in requirepeer" in msg
 
   test "error: raw zero byte in keyword connect-target values":
     # A host list's second element is reached through the per-entry check.

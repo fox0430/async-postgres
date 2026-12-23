@@ -106,10 +106,10 @@ type
     ## The client refused the connection to uphold a config requirement
     ## (``sslmode=require`` or stronger, failing closed where the backend cannot
     ## verify; ``channel_binding=require``; ``require_auth``;
-    ## ``min_protocol_version``; ``sslcertmode=require``; direct-SSL ALPN; a CRL
-    ## that cannot be read) or a tampering check a genuine server
-    ## always passes (SCRAM signature, nonce, message order and iteration floor;
-    ## data injected after 'S'; SCRAM-SHA-256-PLUS offered without TLS).
+    ## ``min_protocol_version``; ``sslcertmode=require``; ``requirepeer``;
+    ## direct-SSL ALPN; a CRL that cannot be read) or a tampering check a
+    ## genuine server always passes (SCRAM signature, nonce, message order and
+    ## iteration floor; data injected after 'S'; SCRAM-SHA-256-PLUS offered without TLS).
     ##
     ## It names the requirement that failed, not whether a misconfiguration or
     ## a MITM caused it. The server's own refusals (a TLS alert, a wrong

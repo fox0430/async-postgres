@@ -652,6 +652,8 @@ proc applyParam(result: var ConnConfig, key, val: string) =
     result.channelBinding = parseChannelBindingMode(val)
   of "sslnegotiation":
     result.sslNegotiation = parseSslNegotiation(val)
+  of "requirepeer":
+    result.requirePeer = val
   of "require_auth":
     result.requireAuth = parseRequireAuth(val)
   of "application_name":
@@ -1180,7 +1182,7 @@ proc rejectRawNul(config: ConnConfig) =
   ## ``password`` is exempt: it is not a startup item, SCRAM only hashes it, and
   ## the cleartext/MD5 messages are checked when they are built. ``sslpassword``
   ## would not be cut either, but libpq's is a C string, so no key libpq can use
-  ## needs a NUL in it.
+  ## needs a NUL in it. Nor does ``requirepeer`` leave, but no user name has one.
   rejectRawNulField("user", config.user)
   rejectRawNulField("database", config.database)
   rejectRawNulField("application_name", config.applicationName)
@@ -1204,6 +1206,7 @@ proc rejectRawNul(config: ConnConfig) =
   rejectRawNulField("sslkey", config.sslKey)
   rejectRawNulField("sslpassword", config.sslPassword)
   rejectRawNulField("passfile", config.passFile)
+  rejectRawNulField("requirepeer", config.requirePeer)
 
 proc validateConnSettings*(config: var ConnConfig) =
   ## ``validateConnConfig`` without its checks of the TLS minimum and the
@@ -1364,6 +1367,7 @@ proc initConnConfig*(
     sslCrlFile = "",
     sslCrlDir = "",
     sslCertRequired = false,
+    requirePeer = "",
 ): ConnConfig =
   ## Create a connection configuration with sensible defaults.
   ## For DSN-based configuration, use `parseDsn` instead. Unlike `parseDsn`,
@@ -1417,6 +1421,7 @@ proc initConnConfig*(
     maxProtocolVersion: maxProtocolVersion,
     sslMinProtocolVersion: sslMinProtocolVersion,
     sslMaxProtocolVersion: sslMaxProtocolVersion,
+    requirePeer: requirePeer,
   )
   validateConnConfig(result)
   validateClientCertConfig(result)
@@ -1497,8 +1502,6 @@ proc libpqOnly(key, val: string): LibpqOnly =
   ## An empty value (never a variable's, which counts as unset) is stored by
   ## libpq, which refuses it for an enum option.
   case key
-  of "requirepeer":
-    if val.len == 0: loIgnore else: loReject
   of "sslcertmode":
     case val
     of "allow": loIgnore
@@ -2076,7 +2079,7 @@ proc parseDsn*(dsn: string, environment = true): ConnConfig =
   ## A libpq keyword this client does not implement (``gssencmode=disable``,
   ## ``krbsrvname``, ...) is ignored wherever it is set, unless it asks for a
   ## check or a limit this client would not apply
-  ## (``requirepeer``, ...), which is a ``PgConfigError``. So is a value libpq
+  ## (``gssencmode=require``), which is a ``PgConfigError``. So is a value libpq
   ## refuses too (an empty ``sslcertmode=`` in the string or the service
   ## file, ...). ``ssl_min_protocol_version`` and ``ssl_max_protocol_version``
   ## take libpq's names in any case; a minimum below ``TLSv1.2`` reads as
@@ -2113,6 +2116,8 @@ proc parseDsn*(dsn: string, environment = true): ConnConfig =
   ## dropped unread (so is a key given without a certificate, in any mode).
   ## ``sslcertmode=require`` sets ``ConnConfig.sslCertRequired``; for a TCP host
   ## it is a ``PgConfigError`` with ``sslmode`` ``disable`` or ``allow``.
+  ## ``requirepeer`` sets ``ConnConfig.requirePeer``, checked on Unix sockets
+  ## only: as in libpq, a TCP host connects unchecked.
   ## With ``environment = false`` only the string counts: no variable, no
   ## default file and no OS user; a ``service`` there then finds no file.
   ##

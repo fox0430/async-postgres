@@ -371,19 +371,30 @@ proc parseServiceSection*(
 
 # OS user
 
-proc osUserInfo*(): tuple[name, home: string] {.raises: [].} =
-  ## The effective user's name and, on POSIX, home directory from the user
-  ## database, the fallback libpq uses. Empty when unknown.
-  when defined(posix):
+when defined(posix):
+  proc osUserInfo*(uid: Uid): tuple[name, home: string, err: cint] {.raises: [].} =
+    ## ``uid``'s name and home directory from the user database. Empty when
+    ## unknown; ``err`` is the errno of a lookup that failed. Blocks for as long
+    ## as the user database takes.
     var pwd: Passwd
     var res: ptr Passwd
     var buf = newString(16384)
-    if getpwuid_r(geteuid(), addr pwd, cstring(buf), buf.len, addr res) == 0 and
-        res != nil:
+    result.err = getpwuid_r(uid, addr pwd, cstring(buf), buf.len, addr res)
+    # Some systems report an unknown user as one of these.
+    if result.err in [ENOENT, ESRCH]:
+      result.err = 0
+    elif result.err == 0 and res != nil:
       if pwd.pw_name != nil:
         result.name = $pwd.pw_name
       if pwd.pw_dir != nil:
         result.home = $pwd.pw_dir
+
+proc osUserInfo*(): tuple[name, home: string] {.raises: [].} =
+  ## The effective user's name and, on POSIX, home directory from the user
+  ## database, the fallback libpq uses. Empty when unknown.
+  when defined(posix):
+    let info = osUserInfo(geteuid())
+    result = (info.name, info.home)
   elif defined(windows):
     const unlen = 256 # UNLEN
     var buf = newWideCString(unlen + 1)
