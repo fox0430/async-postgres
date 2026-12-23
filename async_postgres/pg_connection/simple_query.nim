@@ -326,7 +326,8 @@ proc cancel*(conn: PgConnection): Future[void] =
   ## key is not 4 to 256 bytes. The TLS connection reads ``sslCrlFile`` and
   ## ``sslCrlDir`` again: if they have become unreadable or expired, or now
   ## revoke the server's certificate, that is a ``PgSecurityError`` and no
-  ## request is sent.
+  ## request is sent. So is a server that, under ``sslCertRequired``, no longer
+  ## asks for the client certificate.
   # A link that needs a long `connectTimeout` needs it for the cancel's dial
   # and handshake too.
   conn.cancelWithin(max(milliseconds(cancelTimeoutMs), conn.config.connectTimeout))

@@ -158,7 +158,9 @@ type
     ## ``async_postgres`` module doc ("Async Backend").
     sslDisable ## Disable SSL
     sslAllow ## Try plaintext; fall back to SSL if refused
-    sslPrefer ## Try SSL; fall back to plaintext if refused (libpq default)
+    sslPrefer
+      ## Try SSL; fall back to plaintext if refused (libpq default),
+      ## unless ``ConnConfig.sslCertRequired``
     sslRequire ## Require SSL; verify the CA chain only if ``sslRootCert`` is set
     sslVerifyCa ## Require SSL + verify CA chain (no hostname verification)
     sslVerifyFull ## Require SSL + verify CA chain and hostname
@@ -348,6 +350,18 @@ type
       ## aes-256-cbc``. Each TLS connection derives the key again on the event
       ## loop, so a high iteration count blocks it for that long. ``$`` /
       ## ``repr`` redact this field.
+    sslCertRequired*: bool
+      ## Fail ``connect`` unless the server asks for the client certificate
+      ## (libpq's ``sslcertmode=require``). If the certificate's key fits no
+      ## signature algorithm the server accepts, OpenSSL sends no certificate
+      ## and, as in libpq, ``connect`` succeeds if the server allows that.
+      ## chronos refuses that for an EC key, and sends an RSA certificate
+      ## anyway, leaving the server to fail the handshake. Needs ``sslCert``,
+      ## and ``sslPrefer`` or stronger, else it is a ``PgConfigError``. A server
+      ## that asks for none or has no TLS, or a Unix socket, fails with
+      ## ``PgSecurityError``, before any credentials are sent; only Unix sockets
+      ## are a ``PgConfigError``. It does not show that the server verified the
+      ## certificate.
     sslSni*: bool
       ## Send TLS SNI (default true; suppressed for IP/empty host). chronos
       ## ignores it: it sends SNI only under `sslVerifyFull`, where BearSSL
@@ -361,10 +375,10 @@ type
       ## On asyncdispatch, a ``MaxProtocol`` in openssl.cnf below the minimum
       ## fails ``connect`` with ``PgConfigError``; set
       ## ``sslMaxProtocolVersion`` to override it. ``sslPrefer`` still connects
-      ## in plaintext to a server without TLS, and under ``sslAllow`` only the
-      ## TLS attempt fails, as for chronos below. Without ``-d:ssl`` neither
-      ## bound has any effect: ``sslPrefer`` and ``sslAllow`` connect in
-      ## plaintext, with a notice on stderr.
+      ## in plaintext to a server without TLS (unless ``sslCertRequired``), and
+      ## under ``sslAllow`` only the TLS attempt fails, as for chronos below.
+      ## Without ``-d:ssl`` neither bound has any effect: ``sslPrefer`` and
+      ## ``sslAllow`` connect in plaintext, with a notice on stderr.
       ## ``sslTls13`` is a ``PgConfigError`` on chronos, whose BearSSL speaks
       ## TLS 1.2 only, unless no TLS is negotiated (``sslDisable`` or only
       ## Unix sockets). Under ``sslAllow`` only its TLS attempt fails, unless
@@ -1117,12 +1131,22 @@ proc checkSslVersionOrder*(config: ConnConfig) {.raises: [PgConfigError].} =
         " is greater than ssl_max_protocol_version " & $max.get,
     )
 
+proc checkSslCertModeAllowed*(config: ConnConfig) {.raises: [PgConfigError].} =
+  ## Reject ``sslCertRequired`` under an sslmode that sends no certificate.
+  if config.sslCertRequired and config.sslMode in {sslDisable, sslAllow}:
+    raise newException(
+      PgConfigError,
+      "sslcertmode=require needs sslmode of prefer or stronger (got " &
+        config.sslMode.dsnName & ")",
+    )
+
 proc validateTlsConfig*(
     config: ConnConfig, overTcp = true
 ) {.raises: [PgConfigError].} =
   ## Reject TLS settings no server can satisfy (as libpq): a TLS requirement in a
-  ## build without TLS (asyncdispatch without ``-d:ssl``), or, when ``overTcp``,
-  ## a verified sslmode without ``sslrootcert`` (a Unix socket skips TLS).
+  ## build without TLS (asyncdispatch without ``-d:ssl``), or, when ``overTcp``
+  ## (a Unix socket skips TLS), a verified sslmode without ``sslrootcert`` or a
+  ## required client certificate that would not be sent.
   when not hasTls:
     const hint = ", which this build lacks (compile with -d:ssl)"
     if config.sslMode in {sslRequire, sslVerifyCa, sslVerifyFull}:
@@ -1135,6 +1159,15 @@ proc validateTlsConfig*(
       raise newException(
         PgConfigError,
         "require_auth allows only SCRAM-SHA-256-PLUS, which needs TLS" & hint,
+      )
+    if config.sslCertRequired:
+      raise newException(PgConfigError, "sslcertmode=require needs TLS" & hint)
+  if overTcp and config.sslCertRequired:
+    checkSslCertModeAllowed(config)
+    if config.sslCert.len == 0:
+      raise newException(
+        PgConfigError,
+        "sslcertmode=require needs a client certificate (sslcert, sslkey)",
       )
   if overTcp and config.sslMode in {sslVerifyCa, sslVerifyFull} and
       config.sslRootCert.len == 0 and not config.sslRootCertSystem:
@@ -1195,8 +1228,8 @@ func dialAddr*(entry: HostEntry): string {.inline.} =
   ## Unlike libpq, a name in `hostaddr` is resolved rather than rejected.
   if entry.hostaddr.len > 0: entry.hostaddr else: entry.host
 
-func onlyUnixSockets(config: ConnConfig): bool =
-  ## Every host is a Unix socket, so no TLS is ever negotiated.
+func onlyUnixSockets*(config: ConnConfig): bool =
+  ## Every host is a Unix socket, so no TLS is ever negotiated. Sibling-only.
   if config.hosts.len == 0:
     isUnixSocket(if config.hostaddr.len > 0: config.hostaddr else: config.host)
   else:

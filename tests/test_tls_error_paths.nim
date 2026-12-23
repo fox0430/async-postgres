@@ -195,8 +195,14 @@ suite "TLS error paths: client cert/key/CA loading":
     # AF_UNIX via `dialAddr` and skip TLS entirely. The check runs before
     # any dial, so no server is needed; a directly constructed `HostEntry`
     # must fail the same way as a parsed DSN.
-    proc runTest(): Future[bool] {.async.} =
+    proc runTest(certRequired: bool): Future[bool] {.async.} =
       var cfg = testConfig(5432, sslRequire)
+      cfg.sslCertRequired = certRequired
+      if certRequired:
+        # Without `hosts`, the config's own validation reports it first.
+        cfg.hosts = @[HostEntry(host: "127.0.0.1", port: 5432)]
+        cfg.sslCert = readFile(CertDir / "server.crt")
+        cfg.sslKey = readFile(CertDir / "server.key")
       var configFault = false
       try:
         let conn = await connectToHost(
@@ -204,11 +210,13 @@ suite "TLS error paths: client cert/key/CA loading":
           HostEntry(host: "db.example.com", hostaddr: "/var/run/postgresql", port: 5432),
         )
         await conn.close()
-      except PgConfigError:
-        configFault = true
+      except PgConfigError as e:
+        configFault = "Invalid hostaddr" in e.msg
       configFault
 
-    check waitFor(runTest())
+    check waitFor(runTest(certRequired = false))
+    require ensureTestCerts()
+    check waitFor(runTest(certRequired = true))
 
   test "connectToHost dials the entry, not the config scalars":
     # `connectToHost` is a low-level dial primitive: the target is `entry`, so
@@ -393,7 +401,7 @@ suite "direct SSL: ALPN enforcement":
     sock.bindAddr(Port(0))
     int(sock.getLocalAddr()[1])
 
-  proc runAlpnProbe(opensslPath: string): string =
+  proc runAlpnProbe(opensslPath: string, certRequired = false): string =
     ## Start `openssl s_server` without ALPN and try a direct-TLS connection.
     ## Returns the client's error message, or a descriptive message when the
     ## server exits early (e.g. bind failure) so the caller's check fails
@@ -425,7 +433,12 @@ suite "direct SSL: ALPN enforcement":
       except OSError:
         discard
       p.close()
-    proc runTest(): Future[string] {.async.} =
+    var config = testConfig(port, sslRequire, sslnDirect)
+    if certRequired:
+      config.sslCertRequired = true
+      config.sslCert = readFile(CertDir / "server.crt")
+      config.sslKey = readFile(CertDir / "server.key")
+    proc runTest(config: ConnConfig): Future[string] {.async.} =
       var msg = ""
       for attempt in 0 ..< 30:
         let exitCode = p.peekExitCode()
@@ -442,11 +455,11 @@ suite "direct SSL: ALPN enforcement":
             msg.add(": " & extra)
           break
         try:
-          let conn = await connect(testConfig(port, sslRequire, sslnDirect))
+          let conn = await connect(config)
           await conn.close()
         except PgError as e:
           msg = e.msg
-          if "ALPN" in msg:
+          if "ALPN" in msg or "sslcertmode" in msg:
             break
         except AsyncTimeoutError as e:
           # A single host's `connectTimeout` surfaces raw (see `connect`). On a
@@ -458,7 +471,19 @@ suite "direct SSL: ALPN enforcement":
 
     # chronos waitFor returns `lent string` (a view into the future's frame);
     # materialize it into the owned result before the future is released.
-    result = waitFor runTest()
+    result = waitFor runTest(config)
+
+  test "a peer without ALPN is not blamed on sslCertRequired":
+    # The server asks for no certificate either.
+    let opensslPath = findExe("openssl")
+    if opensslPath.len == 0:
+      skip()
+    else:
+      let msg = runAlpnProbe(opensslPath, certRequired = true)
+      if "SSL_set_cert_cb" in msg:
+        skip() # Apple's system libssl
+      else:
+        check "without ALPN" in msg
 
   when hasAsyncDispatch:
     test "peer without the postgresql ALPN protocol is rejected":

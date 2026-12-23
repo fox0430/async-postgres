@@ -1363,6 +1363,7 @@ proc initConnConfig*(
     sslPassword = "",
     sslCrlFile = "",
     sslCrlDir = "",
+    sslCertRequired = false,
 ): ConnConfig =
   ## Create a connection configuration with sensible defaults.
   ## For DSN-based configuration, use `parseDsn` instead. Unlike `parseDsn`,
@@ -1394,6 +1395,7 @@ proc initConnConfig*(
     sslCert: sslCert,
     sslKey: sslKey,
     sslPassword: sslPassword,
+    sslCertRequired: sslCertRequired,
     sslSni: sslSni,
     channelBinding: channelBinding,
     applicationName: applicationName,
@@ -1433,6 +1435,7 @@ type
     loIgnore
     loReject
     loNoClientCert ## Holds unless a client certificate is set.
+    loNeedClientCert ## Sets ``ConnConfig.sslCertRequired``.
     loInvalid ## A value libpq refuses too.
 
 const
@@ -1484,11 +1487,12 @@ const
     ## ``extraParams``.
 
 proc libpqOnly(key, val: string): LibpqOnly =
-  ## libpq keywords this client does not implement. Ignoring one that asks
-  ## for a check or a limit would quietly weaken the connection, so those are
-  ## rejected unless the value asks for what already holds (no GSS
+  ## libpq keywords this client implements in part or not at all. Ignoring one
+  ## that asks for a check or a limit would quietly weaken the connection, so
+  ## those are rejected unless the value asks for what already holds (no GSS
   ## encryption, a client certificate only if set, or none when none is
-  ## set). A value libpq itself refuses is `loInvalid`.
+  ## set) or, as ``sslcertmode=require``, is applied (``loNeedClientCert``).
+  ## A value libpq itself refuses is `loInvalid`.
   ##
   ## An empty value (never a variable's, which counts as unset) is stored by
   ## libpq, which refuses it for an enum option.
@@ -1499,7 +1503,7 @@ proc libpqOnly(key, val: string): LibpqOnly =
     case val
     of "allow": loIgnore
     of "disable": loNoClientCert
-    of "require": loReject
+    of "require": loNeedClientCert
     else: loInvalid
   of "gssencmode":
     case val
@@ -1757,6 +1761,7 @@ proc applyFields(f: DsnFields, defaultsDir = ""): ConnConfig =
   var noClientCert = none(string) # where an sslcertmode=disable came from
   var modeGiven = false
   var modeOrigin = ""
+  var certModeOrigin = "" # of sslcertmode=require
   var systemOrigin = "" # of sslrootcert=system
   var tcpUserTimeout = none(DsnItem)
   var fallbackAppName = ""
@@ -1831,6 +1836,10 @@ proc applyFields(f: DsnFields, defaultsDir = ""): ConnConfig =
         .withOrigin(it.origin)
     of loNoClientCert:
       noClientCert = some(it.origin)
+      continue
+    of loNeedClientCert:
+      result.sslCertRequired = true
+      certModeOrigin = it.origin
       continue
     of loNone:
       discard
@@ -1928,6 +1937,12 @@ proc applyFields(f: DsnFields, defaultsDir = ""): ConnConfig =
       if result.requireAuth == {amScramSha256Plus}:
         origins.add requireAuthOrigin
     raise e.withOrigin(joinOrigins(origins))
+  if not result.hosts.allIt(isUnixSocket(it.dialAddr)):
+    # A missing certificate waits for `connect`: the caller may set it in code.
+    try:
+      checkSslCertModeAllowed(result)
+    except PgConfigError as e:
+      raise e.withOrigin(joinOrigins([certModeOrigin, modeOrigin]))
   if result.applicationName.len == 0:
     result.applicationName = fallbackAppName
   if tcpUserTimeout.isSome and result.keepAlive and
@@ -2096,6 +2111,8 @@ proc parseDsn*(dsn: string, environment = true): ConnConfig =
   ## one in the string with it is a ``PgConfigError`` unless ``sslmode`` is
   ## ``disable`` or ``allow``, where the string's certificate and key are
   ## dropped unread (so is a key given without a certificate, in any mode).
+  ## ``sslcertmode=require`` sets ``ConnConfig.sslCertRequired``; for a TCP host
+  ## it is a ``PgConfigError`` with ``sslmode`` ``disable`` or ``allow``.
   ## With ``environment = false`` only the string counts: no variable, no
   ## default file and no OS user; a ``service`` there then finds no file.
   ##

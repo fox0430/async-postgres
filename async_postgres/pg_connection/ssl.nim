@@ -216,6 +216,9 @@ when hasAsyncDispatch and defined(ssl):
       bio: BIO, crl: ptr pointer, cb: pem_password_cb, userdata: pointer
     ): pointer {.cdecl, gcsafe, raises: [].}
     X509CrlFreeFn = proc(crl: pointer) {.cdecl, gcsafe, raises: [].}
+    CertCb = proc(ssl: SslPtr, arg: pointer): cint {.cdecl, gcsafe, raises: [].}
+    SslSetCertCbFn =
+      proc(ssl: SslPtr, cb: CertCb, arg: pointer) {.cdecl, gcsafe, raises: [].}
     X509VerifyErrorStringFn = proc(code: clong): cstring {.cdecl, gcsafe, raises: [].}
 
   # Apple's system libssl/libcrypto omit some of these symbols; an eager
@@ -249,6 +252,7 @@ when hasAsyncDispatch and defined(ssl):
     sslGetWbio = cast[SslGetBioFn](resolveSym(sslDynlib, "SSL_get_wbio"))
     sslGet0AlpnSelected =
       cast[SslGet0AlpnSelectedFn](resolveSym(sslDynlib, "SSL_get0_alpn_selected"))
+    sslSetCertCb = cast[SslSetCertCbFn](resolveSym(sslDynlib, "SSL_set_cert_cb"))
     sslCtxSetAlpnProtos =
       cast[SslCtxSetAlpnProtosFn](resolveSym(sslDynlib, "SSL_CTX_set_alpn_protos"))
     sslCtxSetDefaultPasswdCb = cast[SslCtxSetDefaultPasswdCbFn](resolveSym(
@@ -278,6 +282,11 @@ when hasAsyncDispatch and defined(ssl):
     x509VerifyErrorString = cast[X509VerifyErrorStringFn](resolveSym(
       utilDynlib, "X509_verify_cert_error_string"
     ))
+
+  proc noteCertRequest(ssl: SslPtr, arg: pointer): cint {.cdecl, raises: [].} =
+    ## OpenSSL calls it when the server asks for a client certificate.
+    cast[ptr bool](arg)[] = true
+    1
 
   type PemPassphrase = object ## Userdata of `givePemPassphrase`.
     text: cstring ## Borrowed from the config, not copied.
@@ -948,7 +957,7 @@ proc checkTlsVersionBoundsSupported*(config: ConnConfig) {.raises: [PgConfigErro
   ## checks ``tlsFirst``.
   when hasAsyncDispatch and defined(ssl):
     # A server without TLS gets plaintext; `establishTls` checks for the rest.
-    if config.sslMode == sslPrefer:
+    if config.sslMode == sslPrefer and not config.sslCertRequired:
       return
     # Nothing to probe with: `establishTls` reports the failure itself.
     let ctx =
@@ -973,6 +982,16 @@ proc checkCrlFunctionsPresent*(config: ConnConfig) {.raises: [PgConfigError].} =
     if config.verifiesServerCert and
         (config.sslCrlFile.len > 0 or config.sslCrlDir.len > 0):
       requireCrlFunctions()
+
+proc checkCertCallbackPresent*(config: ConnConfig) {.raises: [PgConfigError].} =
+  ## Refuse ``sslCertRequired`` where libssl cannot tell whether the server
+  ## asked for a certificate, as libpq does.
+  when hasAsyncDispatch and defined(ssl):
+    if config.sslCertRequired and sslSetCertCb == nil:
+      raise newException(
+        PgConfigError,
+        "sslcertmode=require is not supported: libssl does not export SSL_set_cert_cb",
+      )
 
 proc validateDirectSslCompatible*(config: ConnConfig) {.raises: [PgConfigError].} =
   ## Reject ``sslnegotiation=direct`` with weak ``sslmode``.
@@ -1000,7 +1019,32 @@ when hasTls:
           selected.escape("", "") & "' (expected '" & PgAlpnProtocol & "')",
       )
 
+  proc checkClientCertSent(requested, sent: bool) {.raises: [PgSecurityError].} =
+    ## Enforce ``sslCertRequired`` on a finished handshake.
+    if not requested:
+      const msg = "sslcertmode=require: server did not request a client certificate"
+      when hasChronos:
+        # BearSSL does not tell the two apart.
+        raise newException(
+          PgSecurityError, msg & ", or accepts no signature algorithm BearSSL knows"
+        )
+      else:
+        raise newException(PgSecurityError, msg)
+    if not sent:
+      raise newException(
+        PgSecurityError,
+        "sslcertmode=require: server accepts no signature algorithm the client " &
+          "certificate's key can use, so it was not sent",
+      )
+
 when hasChronos:
+  func choseClientCert(authType, hashId: byte): bool =
+    ## BearSSL's answer to a CertificateRequest named a certificate to send.
+    ## Static ECDH has auth type 0, as does no certificate, but hash id -1.
+    ## Never false for an RSA key: with no algorithm in common, BearSSL still
+    ## sends it, signed with MD5+SHA1, for the server to refuse.
+    authType != 0 or hashId == 0xFF
+
   proc readHashedDir(dir: string, pem: var string) {.raises: [OSError].} =
     var paths: seq[string]
     for kind, path in walkDir(dir):
@@ -1215,6 +1259,14 @@ when hasTls:
         raise newException(PgConnectionError, "TLS handshake failed: " & e.msg, e)
       if direct:
         assertAlpnPostgres(conn.tlsStream.getSelectedAlpnProtocol())
+      if config.sslCertRequired:
+        # All stay 0 without a CertificateRequest: BearSSL stores the signature
+        # algorithms it knows of those listed (maybe none), then how the
+        # certificate it chose to send authenticates.
+        let sent = choseClientCert(
+          conn.tlsStream.ccontext.authType, conn.tlsStream.ccontext.hashId
+        )
+        checkClientCertSent(conn.tlsStream.ccontext.hashes != 0 or sent, sent)
       conn.finishTls()
     else:
       let direct = config.sslNegotiation == sslnDirect
@@ -1361,9 +1413,25 @@ when hasTls:
           enforceVerifyFullIdentity(conn.socket.sslHandle, sslHost)
         # Drive the handshake now so the peer cert is available before SCRAM
         # decides channel binding (asyncnet defers it to the first send/recv).
-        await driveTlsHandshake(conn.socket, config.verifiesServerCert, direct)
+        let requested = new(bool)
+        if config.sslCertRequired:
+          checkCertCallbackPresent(config)
+          let socket = conn.socket
+          sslSetCertCb(socket.sslHandle, noteCertRequest, addr requested[])
+          try:
+            await driveTlsHandshake(socket, config.verifiesServerCert, direct)
+          finally:
+            # A renegotiation must not write to `requested` once it is freed.
+            # A close during the handshake (a timed-out cancel) freed the SSL.
+            if not socket.isClosed:
+              sslSetCertCb(socket.sslHandle, nil, nil)
+        else:
+          await driveTlsHandshake(conn.socket, config.verifiesServerCert, direct)
         if direct:
           assertAlpnPostgres(getSelectedAlpnOpenssl(conn.socket.sslHandle))
+        if config.sslCertRequired:
+          # As in libpq, a loaded certificate counts as sent.
+          checkClientCertSent(requested[], sent = true)
         conn.sslEnabled = true
         # Server certificate DER for SCRAM-SHA-256-PLUS channel binding. When
         # unavailable, the cause is kept for authentication to report.
@@ -1425,7 +1493,8 @@ when hasTls:
 
 proc negotiateSSL*(conn: PgConnection, config: ConnConfig, sslHost: string) {.async.} =
   ## Negotiate TLS (SSLRequest or Direct). ``sslHost`` is cert verification name.
-  ## Only ``prefer`` falls back to plaintext on 'N'; without TLS in this build,
+  ## Only ``prefer`` falls back to plaintext on 'N', and not with
+  ## ``sslCertRequired`` (``PgSecurityError``); without TLS in this build,
   ## ``prefer`` and ``allow`` return at once (a notice only if a client
   ## certificate, a TLS version bound or a CRL is configured).
   ## Downgrade and fallback notices (plaintext fallback, dropped client
@@ -1536,7 +1605,7 @@ proc negotiateSSL*(conn: PgConnection, config: ConnConfig, sslHost: string) {.as
       let tlsRequired = config.sslMode in {sslRequire, sslVerifyCa, sslVerifyFull}
       if extraBytesBuffered or conn.socketHasPendingData():
         const msg = "Received data after SSL refusal"
-        if tlsRequired:
+        if tlsRequired or config.sslCertRequired:
           raise newException(PgSecurityError, msg)
         raise newException(PgProtocolError, msg)
       if tlsRequired:
@@ -1554,6 +1623,10 @@ proc negotiateSSL*(conn: PgConnection, config: ConnConfig, sslHost: string) {.as
             "require_auth allows only SCRAM-SHA-256-PLUS, but server does not support SSL",
           )
         raise newException(PgConnectionError, "Server does not support SSL")
+      if config.sslCertRequired:
+        raise newException(
+          PgSecurityError, "sslcertmode=require, but server does not support SSL"
+        )
       # sslPrefer: a forged 'N' downgrades to plaintext; sslRequire+ prevents it.
       warnStderr "pg_connection: SSL refused by server, falling back to plaintext (sslmode=prefer)"
       if config.explicitClientCert:
