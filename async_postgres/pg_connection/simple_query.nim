@@ -330,7 +330,8 @@ proc cancel*(conn: PgConnection): Future[void] =
   ## revoke the server's certificate, that is a ``PgSecurityError`` and no
   ## request is sent. So is a server that, under ``sslCertRequired``, no longer
   ## asks for the client certificate, or one that no longer runs as
-  ## ``requirePeer``.
+  ## ``requirePeer``; if the user database cannot be read to tell, that is a
+  ## ``PgUnavailableError``.
   # A link that needs a long `connectTimeout` needs it for the cancel's dial
   # and handshake too.
   conn.cancelWithin(max(milliseconds(cancelTimeoutMs), conn.config.connectTimeout))
